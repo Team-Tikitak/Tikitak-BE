@@ -163,11 +163,73 @@ class TeamMemberRepositoryIntegrationTest extends IntegrationTest {
 		List<Long> memberIds = teamMemberRepository.findDistinctMemberIdsWithActiveMembership(
 				MemberStatus.ACTIVE,
 				TeamMemberStatus.ACTIVE,
+				TeamStatus.ACTIVE,
+				0L,
+				100
+		);
+		long count = teamMemberRepository.countDistinctMemberIdsWithActiveMembership(
+				MemberStatus.ACTIVE,
+				TeamMemberStatus.ACTIVE,
 				TeamStatus.ACTIVE
 		);
 
 		assertThat(twoTeams.getId()).isLessThan(single.getId());
 		assertThat(memberIds).containsExactly(twoTeams.getId(), single.getId());
+		assertThat(count).isEqualTo(2L);
+	}
+
+	@Test
+	@DisplayName("키셋 페이지는 afterMemberId 다음 회원 id부터 size개를 오름차순·중복 없이 주고, 마지막 뒤는 빈 페이지다")
+	void findDistinctMemberIdsWithActiveMembershipReadsKeysetPages() {
+		Member first = persist(member("keyset-1"));
+		Member withdrawn = persist(member("keyset-withdrawn", MemberStatus.INACTIVE, null));
+		Member second = persist(member("keyset-2"));
+		Member leftOnly = persist(member("keyset-left-only"));
+		Member third = persist(member("keyset-3"));
+		Member inactiveTeamOnly = persist(member("keyset-inactive-team-only"));
+		Member fourth = persist(member("keyset-4"));
+		Member fifth = persist(member("keyset-5"));
+		Team activeTeam = persist(team("keyset-active"));
+		Team otherActiveTeam = persist(team("keyset-other-active"));
+		Team inactiveTeam = persist(team("keyset-inactive", TeamStatus.INACTIVE, BASE_TIME.minusDays(1)));
+
+		// 활성 팀 두 곳에 멤버십이 있는 회원(중복 후보)을 페이지 경계 양쪽에 둔다.
+		for (Member member : List.of(first, second, third, fourth, fifth)) {
+			persist(teamMember(member, activeTeam, TeamMemberRole.MEMBER, TeamMemberStatus.ACTIVE));
+		}
+		persist(teamMember(second, otherActiveTeam, TeamMemberRole.MEMBER, TeamMemberStatus.ACTIVE));
+		persist(teamMember(third, otherActiveTeam, TeamMemberRole.MEMBER, TeamMemberStatus.ACTIVE));
+		persist(teamMember(withdrawn, activeTeam, TeamMemberRole.MEMBER, TeamMemberStatus.ACTIVE));
+		persist(teamMember(leftOnly, activeTeam, TeamMemberRole.MEMBER, TeamMemberStatus.LEFT));
+		persist(teamMember(inactiveTeamOnly, inactiveTeam, TeamMemberRole.OWNER, TeamMemberStatus.ACTIVE));
+		flushAndClear();
+
+		List<Long> page1 = page(0L, 2);
+		List<Long> page2 = page(page1.get(page1.size() - 1), 2);
+		List<Long> page3 = page(page2.get(page2.size() - 1), 2);
+		List<Long> afterLast = page(page3.get(page3.size() - 1), 2);
+		List<Long> fromMiddle = page(withdrawn.getId(), 3);
+
+		assertThat(page1).containsExactly(first.getId(), second.getId());
+		assertThat(page2).containsExactly(third.getId(), fourth.getId());
+		assertThat(page3).containsExactly(fifth.getId());
+		assertThat(afterLast).isEmpty();
+		assertThat(fromMiddle).containsExactly(second.getId(), third.getId(), fourth.getId());
+		assertThat(teamMemberRepository.countDistinctMemberIdsWithActiveMembership(
+				MemberStatus.ACTIVE,
+				TeamMemberStatus.ACTIVE,
+				TeamStatus.ACTIVE
+		)).isEqualTo(5L);
+	}
+
+	private List<Long> page(Long afterMemberId, int size) {
+		return teamMemberRepository.findDistinctMemberIdsWithActiveMembership(
+				MemberStatus.ACTIVE,
+				TeamMemberStatus.ACTIVE,
+				TeamStatus.ACTIVE,
+				afterMemberId,
+				size
+		);
 	}
 
 	@Test

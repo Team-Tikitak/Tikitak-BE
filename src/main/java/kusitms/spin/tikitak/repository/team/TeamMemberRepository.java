@@ -204,6 +204,9 @@ public interface TeamMemberRepository extends JpaRepository<TeamMember, Long>, D
 			@Param("teamStatus") TeamStatus teamStatus
 	);
 
+	/**
+	 * 회원 id 키셋 페이지. {@code afterMemberId}보다 큰 회원 id를 오름차순으로 최대 {@code size}개 준다.
+	 */
 	@Query("""
 			select distinct m.id
 			from TeamMember tm
@@ -212,9 +215,28 @@ public interface TeamMemberRepository extends JpaRepository<TeamMember, Long>, D
 			where m.status = :memberStatus
 				and tm.status = :teamMemberStatus
 				and t.status = :teamStatus
+				and m.id > :afterMemberId
 			order by m.id
+			limit :size
 			""")
 	List<Long> findDistinctMemberIdsWithActiveMembership(
+			@Param("memberStatus") MemberStatus memberStatus,
+			@Param("teamMemberStatus") TeamMemberStatus teamMemberStatus,
+			@Param("teamStatus") TeamStatus teamStatus,
+			@Param("afterMemberId") Long afterMemberId,
+			@Param("size") int size
+	);
+
+	@Query("""
+			select count(distinct m.id)
+			from TeamMember tm
+			join tm.member m
+			join tm.team t
+			where m.status = :memberStatus
+				and tm.status = :teamMemberStatus
+				and t.status = :teamStatus
+			""")
+	long countDistinctMemberIdsWithActiveMembership(
 			@Param("memberStatus") MemberStatus memberStatus,
 			@Param("teamMemberStatus") TeamMemberStatus teamMemberStatus,
 			@Param("teamStatus") TeamStatus teamStatus

@@ -3,6 +3,7 @@ package kusitms.spin.tikitak.repository.notification;
 import kusitms.spin.tikitak.domain.member.entity.Member;
 import kusitms.spin.tikitak.domain.notification.entity.MemberDeviceToken;
 import kusitms.spin.tikitak.domain.notification.enums.DevicePlatform;
+import kusitms.spin.tikitak.repository.notification.projection.DeviceTokenRow;
 import kusitms.spin.tikitak.support.IntegrationTest;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -11,6 +12,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.tuple;
 
 class MemberDeviceTokenRepositoryIntegrationTest extends IntegrationTest {
 
@@ -45,6 +47,31 @@ class MemberDeviceTokenRepositoryIntegrationTest extends IntegrationTest {
 		assertThat(tokens)
 				.extracting(MemberDeviceToken::getFcmToken)
 				.containsExactlyInAnyOrder("token-1", "token-2");
+	}
+
+	@Test
+	@DisplayName("요청한 회원들의 디바이스 토큰만 id, 회원 id, fcmToken으로 조회한다")
+	void findTokenRowsByMemberIdsReturnsOnlyRequestedMembersTokens() {
+		Member multi = persist(member("rows-multi"));
+		Member single = persist(member("rows-single"));
+		Member noToken = persist(member("rows-no-token"));
+		Member notRequested = persist(member("rows-not-requested"));
+		MemberDeviceToken multi1 = persist(MemberDeviceToken.register(multi, "rows-token-1", DevicePlatform.ANDROID));
+		MemberDeviceToken multi2 = persist(MemberDeviceToken.register(multi, "rows-token-2", DevicePlatform.IOS));
+		MemberDeviceToken single1 = persist(MemberDeviceToken.register(single, "rows-token-3", DevicePlatform.ANDROID));
+		persist(MemberDeviceToken.register(notRequested, "rows-token-4", DevicePlatform.ANDROID));
+		flushAndClear();
+
+		List<DeviceTokenRow> rows = deviceTokenRepository.findTokenRowsByMemberIds(
+				List.of(multi.getId(), single.getId(), noToken.getId()));
+
+		assertThat(rows)
+				.extracting(DeviceTokenRow::getId, DeviceTokenRow::getMemberId, DeviceTokenRow::getFcmToken)
+				.containsExactly(
+						tuple(multi1.getId(), multi.getId(), "rows-token-1"),
+						tuple(multi2.getId(), multi.getId(), "rows-token-2"),
+						tuple(single1.getId(), single.getId(), "rows-token-3")
+				);
 	}
 
 	@Test

@@ -2,9 +2,14 @@ package kusitms.spin.tikitak.global.config;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
+/**
+ * @param cron      배치 실행 cron(KST). 비어 있으면 매일 자정
+ * @param chunkSize 한 번에 읽는 회원 수(회원 id 키셋 페이지 크기). 1 미만이면 기본값
+ */
 @ConfigurationProperties(prefix = "notification.daily-question-opened")
 public record DailyQuestionOpenedNotificationProperties(
-		String cron
+		String cron,
+		int chunkSize
 ) {
 
 	/**
@@ -15,9 +20,14 @@ public record DailyQuestionOpenedNotificationProperties(
 
 	public static final String DEFAULT_CRON = "0 0 0 * * *";
 
+	public static final int DEFAULT_CHUNK_SIZE = 1000;
+
 	public DailyQuestionOpenedNotificationProperties {
 		if (cron == null || cron.isBlank()) {
 			cron = DEFAULT_CRON;
+		}
+		if (chunkSize < 1) {
+			chunkSize = DEFAULT_CHUNK_SIZE;
 		}
 	}
 }

@@ -39,6 +39,7 @@ import static kusitms.spin.tikitak.support.fixture.TeamMemberFixture.activeMembe
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
@@ -273,6 +274,97 @@ class NotificationServiceTest extends UnitTest {
 		inOrder.verify(notificationPersistService).saveForActiveMember(1L, payload, true);
 		inOrder.verify(pushSender).send(anyList(), any());
 		verify(notificationPersistService, never()).deleteDeviceTokens(anyList());
+	}
+
+	@Test
+	@DisplayName("sendPushOnly는 알림을 저장하지 않고, 메시지 data에 notificationId 없이 type을 넣는다")
+	void sendPushOnlyDoesNotSaveAndBuildsDataWithTypeWithoutNotificationId() {
+		NotificationService notificationService = notificationService();
+		NotificationPayload payload = NotificationPayload.builder()
+				.type(NotificationType.DAILY_QUESTION_OPENED)
+				.title("오늘의 질문이 도착했어요")
+				.body("팀원들과 오늘의 질문에 답해 보세요.")
+				.build();
+		when(pushSender.isAvailable()).thenReturn(true);
+		when(pushSender.send(anyList(), any())).thenReturn(List.of(PushResult.success(), PushResult.success()));
+
+		notificationService.sendPushOnly(
+				1L,
+				List.of(new DeviceTokenTarget(1L, "token-1"), new DeviceTokenTarget(2L, "token-2")),
+				payload
+		);
+
+		ArgumentCaptor<PushMessage> captor = ArgumentCaptor.forClass(PushMessage.class);
+		verify(pushSender).send(eq(List.of("token-1", "token-2")), captor.capture());
+		assertThat(captor.getValue()).isEqualTo(new PushMessage(
+				"오늘의 질문이 도착했어요",
+				"팀원들과 오늘의 질문에 답해 보세요.",
+				Map.of("type", "DAILY_QUESTION_OPENED")
+		));
+		assertThat(captor.getValue().data()).doesNotContainKey("notificationId");
+		verify(notificationPersistService, never()).saveForActiveMember(any(), any(), anyBoolean());
+		verify(notificationPersistService, never()).deleteDeviceTokens(anyList());
+	}
+
+	@Test
+	@DisplayName("sendPushOnly도 INVALID_TOKEN인 토큰만 삭제한다")
+	void sendPushOnlyDeletesOnlyInvalidTokens() {
+		NotificationService notificationService = notificationService();
+		NotificationPayload payload = somePayload();
+		when(pushSender.isAvailable()).thenReturn(true);
+		when(pushSender.send(eq(List.of("token-valid", "token-invalid", "token-failed")), any()))
+				.thenReturn(List.of(
+						PushResult.success(),
+						PushResult.invalidToken("UNREGISTERED", "unregistered"),
+						PushResult.failed("UNAVAILABLE", "unavailable")
+				));
+
+		notificationService.sendPushOnly(
+				1L,
+				List.of(
+						new DeviceTokenTarget(1L, "token-valid"),
+						new DeviceTokenTarget(2L, "token-invalid"),
+						new DeviceTokenTarget(3L, "token-failed")
+				),
+				payload
+		);
+
+		verify(notificationPersistService).deleteDeviceTokens(List.of(2L));
+		verify(notificationPersistService, never()).saveForActiveMember(any(), any(), anyBoolean());
+	}
+
+	@Test
+	@DisplayName("sendPushOnly는 토큰이 없으면 발송하지 않는다")
+	void sendPushOnlyDoesNotSendWhenNoDeviceTokens() {
+		NotificationService notificationService = notificationService();
+		when(pushSender.isAvailable()).thenReturn(true);
+
+		notificationService.sendPushOnly(1L, List.of(), somePayload());
+
+		verify(pushSender, never()).send(anyList(), any());
+		verify(notificationPersistService, never()).deleteDeviceTokens(anyList());
+	}
+
+	@Test
+	@DisplayName("sendPushOnly는 푸시 발송기를 쓸 수 없으면 토큰이 있어도 발송하지 않는다")
+	void sendPushOnlyDoesNotSendWhenPushSenderIsNotAvailable() {
+		NotificationService notificationService = notificationService();
+		when(pushSender.isAvailable()).thenReturn(false);
+
+		notificationService.sendPushOnly(1L, List.of(new DeviceTokenTarget(1L, "token-1")), somePayload());
+
+		verify(pushSender, never()).send(anyList(), any());
+		verify(notificationPersistService, never()).deleteDeviceTokens(anyList());
+	}
+
+	@Test
+	@DisplayName("isPushAvailable은 푸시 발송기의 사용 가능 여부를 그대로 돌려준다")
+	void isPushAvailableDelegatesToPushSender() {
+		NotificationService notificationService = notificationService();
+		when(pushSender.isAvailable()).thenReturn(true, false);
+
+		assertThat(notificationService.isPushAvailable()).isTrue();
+		assertThat(notificationService.isPushAvailable()).isFalse();
 	}
 
 	@Test
