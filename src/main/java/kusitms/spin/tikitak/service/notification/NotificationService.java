@@ -283,12 +283,12 @@ public class NotificationService {
 	}
 
 	/**
-	 * 결과 수가 토큰 수와 다르면 결과와 토큰의 짝을 믿을 수 없으므로 어떤 토큰도 지우지 않고 발송 실패로 보고 끝낸다(예외 없음).
+	 * 결과 수가 토큰 수와 다르면 결과와 토큰의 짝을 믿을 수 없으므로 결과를 처리하지 않고 토큰 삭제를 건너뛴 뒤 error 로그만 남기고 끝낸다(예외 없음. 배치는 이 묶음 회원을 success로 센다).
 	 */
 	private void handleResults(List<PushTarget> targets, List<PushResult> results) {
 		if (results.size() != targets.size()) {
 			long memberCount = targets.stream().map(PushTarget::memberId).distinct().count();
-			log.error("푸시 발송 결과 수가 토큰 수와 달라 결과를 처리하지 않고 모두 발송 실패로 봅니다. "
+			log.error("푸시 발송 결과 수가 토큰 수와 달라 결과를 처리하지 않고 토큰 삭제를 건너뜁니다. "
 					+ "tokenCount={}, resultCount={}, memberCount={}", targets.size(), results.size(), memberCount);
 			return;
 		}

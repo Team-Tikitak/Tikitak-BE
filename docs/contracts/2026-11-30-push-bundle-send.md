@@ -9,7 +9,7 @@
 
 ## 결정 사항 (2026-11-30 사람 선택)
 - **묶음 단위**: 청크(회원 1,000명) 안에서 회원 순서대로 토큰을 모아 500개 이하 묶음을 만듭니다. 한 회원의 토큰은 한 묶음에만 넣습니다. 다음 회원을 넣으면 500을 넘으면 그 전까지를 보냅니다. 회원 한 명의 토큰이 500개를 넘는 경우는 비현실적이라 따로 처리하지 않습니다(2026-11-30 사람 결정). 회원당 토큰 수 상한은 코드에 없으므로(`MemberDeviceTokenRepository`, `DeviceTokenService` grep 결과 상한 없음), 그런 회원이 생기면 그 회원만 담긴 501개 이상 묶음이 `send`에서 IAE를 받고 그 회원 1명이 failure로 세집니다(아래 동작 변경 표의 RuntimeException 행).
-- **길이 가드**: 결과 수와 토큰 수가 다르면 그 호출의 토큰을 하나도 지우지 않습니다. error 로그 1건을 남기고 모든 토큰을 발송 실패로 봅니다. 예외는 던지지 않습니다. `FcmPushSender`가 `FirebaseMessagingException`을 전부 FAILED로 바꾸는 처리(`FcmPushSender.java:52-55`)와 결과가 같습니다.
+- **길이 가드**: 결과 수와 토큰 수가 다르면 그 호출의 토큰을 하나도 지우지 않습니다. error 로그 1건만 남기고 결과는 처리하지 않습니다. 예외는 던지지 않으므로 배치는 그 묶음 회원을 success로 셉니다(2026-12-01 critic 반영으로 "모든 토큰을 발송 실패로 봅니다" 표현을 실제 동작에 맞게 고침). `FcmPushSender`가 `FirebaseMessagingException`을 전부 FAILED로 바꾸는 처리(`FcmPushSender.java:52-55`)와 결과가 같습니다.
 - **`notification.batch.sends` 단위**: 지금처럼 회원 단위로 둡니다. 발송 호출 수는 새 카운터 `notification.batch.push.calls{type}`로 셉니다.
 - **측정 지연**: 0ms(#238과 같은 조건)와 지연 50ms를 잽니다. 50ms는 FCM 왕복 시간을 실측한 값이 아니라 가정입니다.
 - **기본값으로 정한 것** (2026-11-30 사람이 추천안 수락):
@@ -88,6 +88,7 @@
 - **ArchUnit C9 명시 예외**: 가짜 발송기의 500개 초과 `IllegalArgumentException`이 C9(service·controller의 raw 예외 생성 금지, 예외 목록 없음, `ConventionArchTest.java:170-177`)에 걸렸습니다. 계약 단계에서 이 규칙을 확인하지 않았습니다. 사람이 "C9에 명시 예외 추가"를 골랐습니다(기각: `BusinessException`은 HTTP 오류용 예외를 측정 코드에 쓰는 것이라서, 검사 제거는 실제 FCM과 동작이 달라져서). 다른 규칙의 예외 상수와 같은 방식으로 `LoadTestPushSender#send` 하나만, "실제 SDK `sendEach`의 IAE를 흉내 내는 측정용 발송기의 전제조건 위반이며 비즈니스 규칙 실패가 아님"이라는 이유와 함께 등록합니다. 새 예외라 PR 리뷰 대상입니다(결정 기록 `2026-11-02-archunit-explicit-exceptions.md`).
 - **기존 `LoadTestPushSenderTest` 입력 축소**: 새 500개 상한 때문에 1,000·10,000개 입력 테스트를 500개(또는 500개씩 나눠 보내기)로 바꿨습니다.
 - **`sendPushOnly` 발송 불가 warn 로그**: 회원이 여럿이라 `memberId=` 대신 `targetCount=`를 남깁니다.
+- **critic 반영 (2026-12-01, 후속 커밋)**: 길이 가드 error 로그·javadoc·이 계약 "길이 가드"의 "모두 발송 실패로 봄" 표현을 실제 동작(결과 미처리, 토큰 삭제 건너뜀, 예외 없음, 배치는 success)에 맞게 고쳤고(동작·로그 인자는 그대로), 결정 기록에 "청크를 넘어 전역으로 묶는 안"의 기각 이유와 `push.calls`가 청크 크기·토큰 분포에 따라 달라진다는 설명을 추가했습니다.
 
 ## 측정 결과 (2026-12-01, 커밋 2)
 결과 문서 `loadtest/results/2026-11-30-push-bundle-send.md`. 모두 1회 측정, 외부 부하 판정 POSSIBLE(측정 앱을 근사로 빼면 다섯 회차 모두 기준 아래).
