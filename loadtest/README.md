@@ -1021,13 +1021,13 @@ bash loadtest/scripts/run-batch-measure.sh --help
 6. 앱 로그에 `Load test daily question opened batch run finished.`가 나올 때까지 기다린다(`BATCH_TIMEOUT`, 기본 21600초). 기동 실패·Runner 미실행·시간 초과면 실패로 끝낸다
 7. `/actuator/prometheus` 스냅샷 저장 → 샘플러 종료 → `pg_stat_statements` 덤프 → 앱 종료
 
-가짜 발송기 값은 인자 > 셸 env(`LOADTEST_PUSH_DELAY_MS` 등) > `loadtest/.env` > 기본값(0) 순으로 정한다. 지연은 `send()` 호출(회원 한 명)마다 한 번이다. 종료 코드는 0(배치 종료 확인), 1(실패. 배치는 끝났지만 Prometheus 스냅샷에 `notification_batch_` 지표가 3회 시도 뒤에도 없으면 `snapshot-failed`), 2(사전 확인 실패)이고, 어느 경우든 샘플러와 앱은 끈다. 스크립트는 스스로 `measure-lock.sh`(10-4) 안에서 다시 실행되므로 따로 감싸지 않아도 된다(`--help`는 잠금 없이 본다).
+가짜 발송기 값은 인자 > 셸 env(`LOADTEST_PUSH_DELAY_MS` 등) > `loadtest/.env` > 기본값(0) 순으로 정한다. 지연은 `send()` 호출(발송) 1회당 한 번이고 토큰 수와 관계없다. #239부터 배치는 토큰 최대 500개 묶음마다 `send()`를 1회 부르므로, 지연 횟수는 회원 수가 아니라 묶음 수(`notification_batch_push_calls_total`)다. 가짜 발송기는 토큰이 500개를 넘으면 쉬기 전에 `IllegalArgumentException`을 던진다(실제 SDK `sendEach`와 같다). 종료 코드는 0(배치 종료 확인), 1(실패. 배치는 끝났지만 Prometheus 스냅샷에 `notification_batch_` 지표가 3회 시도 뒤에도 없으면 `snapshot-failed`), 2(사전 확인 실패)이고, 어느 경우든 샘플러와 앱은 끈다. 스크립트는 스스로 `measure-lock.sh`(10-4) 안에서 다시 실행되므로 따로 감싸지 않아도 된다(`--help`는 잠금 없이 본다).
 
 결과 파일은 `loadtest/results/raw/<RUN_ID>-batch[-<label>]-*`로 남는다.
 
 | 파일 | 내용 |
 |---|---|
-| `-summary.txt` | 조건(지연·실패율·무효율·seed, 프로필, 풀 크기, 다른 컨테이너), 시드 결과(회원·토큰 수, 예상 받는 사람 수), 배치 로그의 `recipientCount`·`successCount`·`failureCount`·`elapsedMs`와 초당 처리 수, Prometheus 스냅샷 요약(배치·받는 사람 조회·발송 루프 시간, 가짜 발송기 토큰별 결과), 샘플러 최대값 |
+| `-summary.txt` | 조건(지연·실패율·무효율·seed, 프로필, 풀 크기, 다른 컨테이너), 시드 결과(회원·토큰 수, 예상 받는 사람 수), 배치 로그의 `recipientCount`·`successCount`·`failureCount`·`elapsedMs`와 초당 처리 수, Prometheus 스냅샷 요약(배치·받는 사람 조회·발송 루프 시간, 회원 단위 success/failure, 발송 호출 수 `batch_push_calls`, 가짜 발송기 토큰별 결과), 샘플러 최대값 |
 | `-app.log` | 앱 로그 전체. 배치 시작(`batch started. recipientCount=`)·종료(`batch completed. ... elapsedMs=`) 줄 |
 | `-seed.log` | `40_bulk_notification.sql` 출력(확인 쿼리 포함) |
 | `-prometheus.txt` / `-prometheus-batch.txt` | 배치 종료 직후 `/actuator/prometheus` 전체 / `notification_batch_*`, `loadtest_push_results_*`, `hikaricp_*`, `process_cpu_usage`, `jvm_memory_used_bytes`만 |
@@ -1040,6 +1040,7 @@ bash loadtest/scripts/run-batch-measure.sh --help
 
 - 전체 소요는 `elapsedMs`(배치 메서드 안: 받는 사람 조회 + 발송 루프)다. 단계별로는 `-summary.txt`의 `recipient_query_duration_seconds_sum`(받는 사람 조회)과 `send_duration_seconds_sum`(발송 루프)을 본다. 매 회차 새 JVM이라 JIT 웜업 전 구간이 포함된다.
 - `notification.batch.sends`는 회원 단위이고 토큰별 `FAILED`도 success로 센다. 토큰별 결과는 `loadtest_push_results_total{status=...}`로 본다.
+- `notification.batch.push.calls`(Prometheus `notification_batch_push_calls_total{type}`, `-summary.txt`의 `batch_push_calls`)는 `PushSender.send` 호출 수다(#239). 청크(회원 1,000명) 안에서 회원 순서대로 토큰을 모아 500개 이하 묶음마다 1씩 오르고, 발송이 예외로 끝나도 센다. 토큰이 없는 회원은 묶음에 넣지 않으므로, 청크에 토큰 있는 회원이 없으면 그 청크는 호출하지 않는다. 가짜 발송기 지연은 이 수만큼 걸린다(지연 합계 ≈ `batch_push_calls` × `--delay-ms`). 이 PC(Windows)에서는 호출당 지연이 설정보다 약 20% 길게 나왔다(50ms 설정에 약 60ms, `results/2026-11-30-push-bundle-send.md` 5절).
 - 회원당 쿼리 수: `-pgss.csv`의 `calls` ÷ `recipientCount`.
 - 샘플러와 대기 루프도 같은 호스트 CPU를 쓴다. Git Bash는 외부 명령 실행이 무거워 간격을 넓게 뒀다(로그 확인 2초 `POLL_INTERVAL`, JVM 5초 `JVM_INTERVAL`, Hikari 1초).
 - 앱 기동 중 샘플러의 `curl --max-time 2`가 끊기면 앱 로그에 `AsyncRequestNotUsableException`(actuator 응답 쓰기 실패) ERROR가 남는다. 배치와는 관계없다(2026-11-25 첫 스모크에서 2건).

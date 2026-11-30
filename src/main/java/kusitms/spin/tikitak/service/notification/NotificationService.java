@@ -76,13 +76,13 @@ public class NotificationService {
 			return;
 		}
 
-		List<String> fcmTokens = deviceTokens.stream()
-				.map(DeviceTokenTarget::fcmToken)
+		List<PushTarget> targets = deviceTokens.stream()
+				.map(deviceToken -> new PushTarget(memberId, deviceToken.id(), deviceToken.fcmToken()))
 				.toList();
 		PushMessage message = toPushMessage(payload, saved.get().notificationId());
 
-		List<PushResult> results = pushSender.send(fcmTokens, message);
-		handleResults(memberId, deviceTokens, results);
+		List<PushResult> results = pushSender.send(fcmTokens(targets), message);
+		handleResults(targets, results);
 	}
 
 	/**
@@ -93,27 +93,38 @@ public class NotificationService {
 	}
 
 	/**
-	 * 알림을 저장하지 않고 이미 조회한 디바이스 토큰으로 푸시만 보낸다. data에는 notificationId 없이 type만 넣는다.
+	 * 알림을 저장하지 않고 이미 조회한 디바이스 토큰으로 푸시만 보낸다. 여러 회원의 토큰을 한 번의 발송으로 묶어 보낼 수 있다.
+	 * data에는 notificationId 없이 type만 넣는다.
 	 * 회원 상태를 다시 확인하지 않으므로, 호출하는 쪽이 활성 회원의 토큰만 넘긴다.
+	 * 목록을 {@link PushSender#MAX_TOKENS_PER_SEND}개 이하로 나누는 것은 호출하는 쪽 책임이다. 넘으면 발송기가 던지는 예외가 그대로 전파된다.
 	 * {@link #send}와 같은 이유로 NOT_SUPPORTED를 명시하고, 무효 토큰 삭제만 {@link NotificationPersistService}의 트랜잭션에서 한다.
 	 */
 	@Transactional(propagation = Propagation.NOT_SUPPORTED)
-	public void sendPushOnly(Long memberId, List<DeviceTokenTarget> deviceTokens, NotificationPayload payload) {
+	public void sendPushOnly(List<PushTarget> targets, NotificationPayload payload) {
 		if (!pushSender.isAvailable()) {
-			log.warn("FCM이 설정되지 않아 알림을 전송하지 않습니다. memberId={}, type={}", memberId, payload.getType());
+			log.warn("FCM이 설정되지 않아 알림을 전송하지 않습니다. targetCount={}, type={}", targets.size(), payload.getType());
 			return;
 		}
-		if (deviceTokens.isEmpty()) {
+		if (targets.isEmpty()) {
 			return;
 		}
 
-		List<String> fcmTokens = deviceTokens.stream()
-				.map(DeviceTokenTarget::fcmToken)
-				.toList();
 		PushMessage message = toPushMessage(payload, null);
 
-		List<PushResult> results = pushSender.send(fcmTokens, message);
-		handleResults(memberId, deviceTokens, results);
+		List<PushResult> results = pushSender.send(fcmTokens(targets), message);
+		handleResults(targets, results);
+	}
+
+	/**
+	 * 푸시 발송 대상 토큰 하나. 여러 회원의 토큰을 한 번에 보낼 때 결과 로그에 회원 id를 남기려고 회원 id를 함께 둔다.
+	 */
+	public record PushTarget(Long memberId, Long deviceTokenId, String fcmToken) {
+	}
+
+	private static List<String> fcmTokens(List<PushTarget> targets) {
+		return targets.stream()
+				.map(PushTarget::fcmToken)
+				.toList();
 	}
 
 	private PushMessage toPushMessage(NotificationPayload payload, Long notificationId) {
@@ -271,17 +282,26 @@ public class NotificationService {
 	private record Cursor(LocalDateTime createdAt, Long id) {
 	}
 
-	private void handleResults(Long memberId, List<DeviceTokenTarget> deviceTokens, List<PushResult> results) {
+	/**
+	 * 결과 수가 토큰 수와 다르면 결과와 토큰의 짝을 믿을 수 없으므로 결과를 처리하지 않고 토큰 삭제를 건너뛴 뒤 error 로그만 남기고 끝낸다(예외 없음. 배치는 이 묶음 회원을 success로 센다).
+	 */
+	private void handleResults(List<PushTarget> targets, List<PushResult> results) {
+		if (results.size() != targets.size()) {
+			long memberCount = targets.stream().map(PushTarget::memberId).distinct().count();
+			log.error("푸시 발송 결과 수가 토큰 수와 달라 결과를 처리하지 않고 토큰 삭제를 건너뜁니다. "
+					+ "tokenCount={}, resultCount={}, memberCount={}", targets.size(), results.size(), memberCount);
+			return;
+		}
 		List<Long> invalidTokenIds = new ArrayList<>();
 		for (int i = 0; i < results.size(); i++) {
 			PushResult result = results.get(i);
-			DeviceTokenTarget deviceToken = deviceTokens.get(i);
+			PushTarget target = targets.get(i);
 			if (result.status() == PushStatus.INVALID_TOKEN) {
-				log.info("유효하지 않은 디바이스 토큰을 삭제합니다. deviceTokenId={}, errorCode={}", deviceToken.id(), result.errorCode());
-				invalidTokenIds.add(deviceToken.id());
+				log.info("유효하지 않은 디바이스 토큰을 삭제합니다. deviceTokenId={}, errorCode={}", target.deviceTokenId(), result.errorCode());
+				invalidTokenIds.add(target.deviceTokenId());
 			} else if (result.status() == PushStatus.FAILED) {
 				log.warn("FCM 알림 전송에 실패했습니다. memberId={}, deviceTokenId={}, errorCode={}, errorMessage={}",
-						memberId, deviceToken.id(), result.errorCode(), result.errorMessage());
+						target.memberId(), target.deviceTokenId(), result.errorCode(), result.errorMessage());
 			}
 		}
 		if (!invalidTokenIds.isEmpty()) {

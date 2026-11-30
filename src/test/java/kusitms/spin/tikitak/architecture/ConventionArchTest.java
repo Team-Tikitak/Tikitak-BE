@@ -61,6 +61,12 @@ class ConventionArchTest {
 			"kusitms.spin.tikitak.controller.auth.AuthController#handleAppleOAuthCallback"
 	);
 
+	/** C9 예외 목록. "클래스 FQCN#메서드 이름" 형식. 이 메서드 안의 raw 예외 생성만 허용한다. */
+	private static final Set<String> C9_RAW_EXCEPTION_EXCEPTIONS = Set.of(
+			// 실제 SDK sendEach의 500개 초과 IAE를 흉내 내는 측정용 발송기의 전제조건 위반이며 비즈니스 규칙 실패가 아님 (#239)
+			"kusitms.spin.tikitak.service.notification.push.LoadTestPushSender#send"
+	);
+
 	private static final List<Class<? extends RuntimeException>> RAW_EXCEPTION_TYPES = List.of(
 			IllegalArgumentException.class,
 			IllegalStateException.class,
@@ -171,7 +177,7 @@ class ConventionArchTest {
 	void c9_noRawRuntimeExceptionsInServiceAndController() {
 		noClasses()
 				.that().resideInAnyPackage("..service..", "..controller..")
-				.should(instantiateAnyOf(RAW_EXCEPTION_TYPES))
+				.should(instantiateAnyOf(RAW_EXCEPTION_TYPES, C9_RAW_EXCEPTION_EXCEPTIONS))
 				.because("CLAUDE.md Architecture/Conventions: 비즈니스 규칙 실패는 new BusinessException(ErrorCode.XXX)로 던진다")
 				.check(PRODUCTION_CLASSES);
 	}
@@ -250,16 +256,22 @@ class ConventionArchTest {
 	/**
 	 * 지정한 예외 타입을 직접 생성(new)하는 호출을 잡는다.
 	 * 서브클래스 생성자의 super(...) 호출은 생성이 아니므로 제외한다 (예: BusinessException extends RuntimeException).
+	 *
+	 * @param methodExceptions 생성을 허용할 호출 위치. "클래스 FQCN#메서드 이름" 형식
 	 */
-	private static ArchCondition<JavaClass> instantiateAnyOf(List<Class<? extends RuntimeException>> types) {
+	private static ArchCondition<JavaClass> instantiateAnyOf(List<Class<? extends RuntimeException>> types,
+			Set<String> methodExceptions) {
 		Set<String> typeNames = types.stream().map(Class::getName).collect(Collectors.toSet());
-		return new ArchCondition<>("instantiate any of " + typeNames) {
+		return new ArchCondition<>("instantiate any of " + typeNames + " outside of explicit exception list "
+				+ methodExceptions) {
 			@Override
 			public void check(JavaClass javaClass, ConditionEvents events) {
 				for (JavaConstructorCall call : javaClass.getConstructorCallsFromSelf()) {
 					String targetName = call.getTargetOwner().getName();
+					String origin = call.getOriginOwner().getName() + "#" + call.getOrigin().getName();
 					// noClasses().should(...) 아래에서 쓰이므로 "조건 충족 = 생성함"으로 기록한다 (never()가 뒤집는다)
-					boolean instantiates = typeNames.contains(targetName) && !isSuperConstructorCall(call);
+					boolean instantiates = typeNames.contains(targetName) && !isSuperConstructorCall(call)
+							&& !methodExceptions.contains(origin);
 					events.add(new SimpleConditionEvent(call, instantiates, call.getDescription()));
 				}
 			}
