@@ -24,7 +24,7 @@ public record LoadTestProperties(
 	/**
 	 * 가짜 푸시 발송기 설정.
 	 *
-	 * @param delayMs          {@code send} 호출(회원 한 명)마다 한 번 쉬는 시간. 0 이상
+	 * @param delayMs          {@code send} 호출(발송) 1회마다 토큰 수와 관계없이 한 번 쉬는 시간. 0 이상
 	 * @param failureRate      토큰별 {@code FAILED} 비율. 0~1
 	 * @param invalidTokenRate 토큰별 {@code INVALID_TOKEN} 비율. 0~1, {@code failureRate}와 합이 1 이하
 	 * @param seed             토큰별 결과를 정하는 해시의 시드

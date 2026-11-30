@@ -20,7 +20,9 @@ import java.util.Map;
  * 로컬 부하 측정(#215) 전용 가짜 {@link PushSender}. 실제 FCM을 부르지 않고, 설정한 지연과 비율로 결과를 만든다.
  * {@code loadtest & !prod} 프로필에서만 등록되고 {@link Primary}라서, 그때만 {@link FcmPushSender} 대신 주입된다.
  * <ul>
- *   <li>{@link #send} 호출(회원 한 명)마다 {@code delay-ms}만큼 한 번 쉰다. FCM {@code sendEach} 한 번의 왕복을 흉내 낸다.</li>
+ *   <li>{@link #send} 호출(발송) 1회마다 토큰 수와 관계없이 {@code delay-ms}만큼 한 번 쉰다. FCM {@code sendEach} 한 번의 왕복을 흉내 낸다.</li>
+ *   <li>토큰이 {@link PushSender#MAX_TOKENS_PER_SEND}개를 넘으면 쉬기 전에 {@link IllegalArgumentException}을 던진다
+ *   (FCM {@code sendEach}와 같음).</li>
  *   <li>토큰마다 (토큰 문자열 + seed) 해시로 [0, 1) 값을 만들어 {@code invalid-token-rate} 미만이면
  *   {@code INVALID_TOKEN}, {@code invalid-token-rate + failure-rate} 미만이면 {@code FAILED}, 나머지는 {@code SUCCESS}.
  *   같은 입력이면 항상 같은 결과다.</li>
@@ -71,6 +73,10 @@ public class LoadTestPushSender implements PushSender {
 	public List<PushResult> send(List<String> tokens, PushMessage message) {
 		if (tokens.isEmpty()) {
 			return List.of();
+		}
+		if (tokens.size() > MAX_TOKENS_PER_SEND) {
+			throw new IllegalArgumentException("tokens must not contain more than " + MAX_TOKENS_PER_SEND
+					+ " elements. size=" + tokens.size());
 		}
 		if (!sleep()) {
 			counters.get(PushStatus.FAILED).increment(tokens.size());

@@ -8,11 +8,13 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.within;
 
 class LoadTestPushSenderTest extends UnitTest {
@@ -87,16 +89,16 @@ class LoadTestPushSenderTest extends UnitTest {
 	@Test
 	@DisplayName("rate가 모두 0이면 전부 SUCCESS다")
 	void allSuccessWhenRatesAreZero() {
-		List<PushResult> results = sender(0, 0.0, 0.0, 0).send(tokens(1_000), MESSAGE);
+		List<PushResult> results = sender(0, 0.0, 0.0, 0).send(tokens(500), MESSAGE);
 
 		assertThat(results).extracting(PushResult::status).containsOnly(PushStatus.SUCCESS);
-		assertThat(count(PushStatus.SUCCESS)).isEqualTo(1_000);
+		assertThat(count(PushStatus.SUCCESS)).isEqualTo(500);
 	}
 
 	@Test
 	@DisplayName("invalid-token-rate가 1이면 전부 INVALID_TOKEN이다")
 	void allInvalidWhenInvalidRateIsOne() {
-		List<PushResult> results = sender(0, 0.0, 1.0, 0).send(tokens(1_000), MESSAGE);
+		List<PushResult> results = sender(0, 0.0, 1.0, 0).send(tokens(500), MESSAGE);
 
 		assertThat(results).extracting(PushResult::status).containsOnly(PushStatus.INVALID_TOKEN);
 	}
@@ -104,7 +106,7 @@ class LoadTestPushSenderTest extends UnitTest {
 	@Test
 	@DisplayName("failure-rate가 1이면 전부 FAILED다")
 	void allFailedWhenFailureRateIsOne() {
-		List<PushResult> results = sender(0, 1.0, 0.0, 0).send(tokens(1_000), MESSAGE);
+		List<PushResult> results = sender(0, 1.0, 0.0, 0).send(tokens(500), MESSAGE);
 
 		assertThat(results).extracting(PushResult::status).containsOnly(PushStatus.FAILED);
 	}
@@ -113,7 +115,7 @@ class LoadTestPushSenderTest extends UnitTest {
 	@DisplayName("토큰 10,000개면 결과 비율이 설정 비율의 ±2%p 안이고, 카운터가 상태별 개수와 같다")
 	void ratiosAreApproximatelyConfigured() {
 		int size = 10_000;
-		List<PushResult> results = sender(0, 0.2, 0.1, 0).send(seedTokens(size), MESSAGE);
+		List<PushResult> results = sendInSlices(sender(0, 0.2, 0.1, 0), seedTokens(size));
 
 		long invalid = results.stream().filter(r -> r.status() == PushStatus.INVALID_TOKEN).count();
 		long failed = results.stream().filter(r -> r.status() == PushStatus.FAILED).count();
@@ -160,6 +162,31 @@ class LoadTestPushSenderTest extends UnitTest {
 		assertThat(elapsedMs).isGreaterThanOrEqualTo(50).isLessThan(5_000);
 	}
 
+	@Test
+	@DisplayName("토큰이 500개를 넘으면 쉬기 전에 IllegalArgumentException을 던지고 카운터를 올리지 않는다")
+	void throwsBeforeDelayWhenTokensExceedMax() {
+		// 쉬었다면 60초가 걸리므로, 바로 끝나면 지연 전에 던진 것이다
+		LoadTestPushSender sender = sender(60_000, 0.0, 0.0, 0);
+
+		long start = System.nanoTime();
+		assertThatThrownBy(() -> sender.send(tokens(PushSender.MAX_TOKENS_PER_SEND + 1), MESSAGE))
+				.isInstanceOf(IllegalArgumentException.class);
+		long elapsedMs = (System.nanoTime() - start) / 1_000_000;
+
+		assertThat(elapsedMs).isLessThan(5_000);
+		assertThat(count(PushStatus.SUCCESS) + count(PushStatus.FAILED) + count(PushStatus.INVALID_TOKEN)).isZero();
+	}
+
+	@Test
+	@DisplayName("토큰이 정확히 500개면 정상으로 보내고 결과도 500개다")
+	void sendsExactlyMaxTokens() {
+		List<PushResult> results = sender(0, 0.0, 0.0, 0).send(tokens(PushSender.MAX_TOKENS_PER_SEND), MESSAGE);
+
+		assertThat(results).hasSize(500)
+				.extracting(PushResult::status).containsOnly(PushStatus.SUCCESS);
+		assertThat(count(PushStatus.SUCCESS)).isEqualTo(500);
+	}
+
 	private LoadTestPushSender sender(long delayMs, double failureRate, double invalidTokenRate, long seed) {
 		LoadTestProperties properties = new LoadTestProperties(
 				new LoadTestProperties.Push(delayMs, failureRate, invalidTokenRate, seed), null);
@@ -180,5 +207,15 @@ class LoadTestPushSenderTest extends UnitTest {
 	/** 시드 SQL(40_bulk_notification.sql)과 같은 모양의 토큰. 번호만 다른 토큰에서도 비율이 맞는지 본다. */
 	private static List<String> seedTokens(int size) {
 		return IntStream.range(0, size).mapToObj(i -> "loadtest-" + (i / 2 + 1) + "-" + (i % 2 + 1)).toList();
+	}
+
+	/** 한 번에 보낼 수 있는 상한({@link PushSender#MAX_TOKENS_PER_SEND})씩 나눠 보내고 결과를 순서대로 합친다. */
+	private static List<PushResult> sendInSlices(LoadTestPushSender sender, List<String> tokens) {
+		List<PushResult> results = new ArrayList<>(tokens.size());
+		for (int from = 0; from < tokens.size(); from += PushSender.MAX_TOKENS_PER_SEND) {
+			int to = Math.min(from + PushSender.MAX_TOKENS_PER_SEND, tokens.size());
+			results.addAll(sender.send(tokens.subList(from, to), MESSAGE));
+		}
+		return results;
 	}
 }

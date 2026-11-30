@@ -17,6 +17,7 @@ import kusitms.spin.tikitak.service.media.ImagePreset;
 import kusitms.spin.tikitak.service.media.ImageUrlResolver;
 import kusitms.spin.tikitak.service.notification.NotificationPersistService.DeviceTokenTarget;
 import kusitms.spin.tikitak.service.notification.NotificationPersistService.SavedNotification;
+import kusitms.spin.tikitak.service.notification.NotificationService.PushTarget;
 import kusitms.spin.tikitak.service.notification.dto.NotificationResponseDTO;
 import kusitms.spin.tikitak.service.notification.push.PushMessage;
 import kusitms.spin.tikitak.service.notification.push.PushResult;
@@ -289,8 +290,7 @@ class NotificationServiceTest extends UnitTest {
 		when(pushSender.send(anyList(), any())).thenReturn(List.of(PushResult.success(), PushResult.success()));
 
 		notificationService.sendPushOnly(
-				1L,
-				List.of(new DeviceTokenTarget(1L, "token-1"), new DeviceTokenTarget(2L, "token-2")),
+				List.of(new PushTarget(1L, 1L, "token-1"), new PushTarget(1L, 2L, "token-2")),
 				payload
 		);
 
@@ -320,11 +320,10 @@ class NotificationServiceTest extends UnitTest {
 				));
 
 		notificationService.sendPushOnly(
-				1L,
 				List.of(
-						new DeviceTokenTarget(1L, "token-valid"),
-						new DeviceTokenTarget(2L, "token-invalid"),
-						new DeviceTokenTarget(3L, "token-failed")
+						new PushTarget(1L, 1L, "token-valid"),
+						new PushTarget(1L, 2L, "token-invalid"),
+						new PushTarget(1L, 3L, "token-failed")
 				),
 				payload
 		);
@@ -334,12 +333,106 @@ class NotificationServiceTest extends UnitTest {
 	}
 
 	@Test
+	@DisplayName("sendPushOnly는 여러 회원의 토큰을 한 번에 보내고, 결과 수가 같으면 INVALID_TOKEN인 토큰만 한 번에 삭제한다")
+	void sendPushOnlySendsMultipleMembersAtOnceAndDeletesOnlyInvalidTokens() {
+		NotificationService notificationService = notificationService();
+		when(pushSender.isAvailable()).thenReturn(true);
+		when(pushSender.send(eq(List.of("m1-a", "m1-b", "m2-a", "m3-a")), any()))
+				.thenReturn(List.of(
+						PushResult.invalidToken("UNREGISTERED", "unregistered"),
+						PushResult.success(),
+						PushResult.failed("UNAVAILABLE", "unavailable"),
+						PushResult.invalidToken("UNREGISTERED", "unregistered")
+				));
+
+		notificationService.sendPushOnly(
+				List.of(
+						new PushTarget(1L, 11L, "m1-a"),
+						new PushTarget(1L, 12L, "m1-b"),
+						new PushTarget(2L, 21L, "m2-a"),
+						new PushTarget(3L, 31L, "m3-a")
+				),
+				somePayload()
+		);
+
+		verify(pushSender).send(eq(List.of("m1-a", "m1-b", "m2-a", "m3-a")), any());
+		verify(notificationPersistService).deleteDeviceTokens(List.of(11L, 31L));
+	}
+
+	@Test
+	@DisplayName("sendPushOnly는 결과가 토큰보다 짧으면 INVALID_TOKEN 결과가 있어도 토큰을 삭제하지 않고 예외도 던지지 않는다")
+	void sendPushOnlyDoesNotDeleteWhenResultsAreShorterThanTokens() {
+		NotificationService notificationService = notificationService();
+		when(pushSender.isAvailable()).thenReturn(true);
+		when(pushSender.send(eq(List.of("token-1", "token-2")), any()))
+				.thenReturn(List.of(PushResult.invalidToken("UNREGISTERED", "unregistered")));
+
+		notificationService.sendPushOnly(
+				List.of(new PushTarget(1L, 1L, "token-1"), new PushTarget(2L, 2L, "token-2")),
+				somePayload()
+		);
+
+		verify(pushSender).send(eq(List.of("token-1", "token-2")), any());
+		verify(notificationPersistService, never()).deleteDeviceTokens(anyList());
+	}
+
+	@Test
+	@DisplayName("sendPushOnly는 결과가 토큰보다 길면 INVALID_TOKEN 결과가 있어도 토큰을 삭제하지 않고 예외도 던지지 않는다")
+	void sendPushOnlyDoesNotDeleteWhenResultsAreLongerThanTokens() {
+		NotificationService notificationService = notificationService();
+		when(pushSender.isAvailable()).thenReturn(true);
+		when(pushSender.send(eq(List.of("token-1")), any()))
+				.thenReturn(List.of(
+						PushResult.invalidToken("UNREGISTERED", "unregistered"),
+						PushResult.invalidToken("UNREGISTERED", "unregistered")
+				));
+
+		notificationService.sendPushOnly(List.of(new PushTarget(1L, 1L, "token-1")), somePayload());
+
+		verify(pushSender).send(eq(List.of("token-1")), any());
+		verify(notificationPersistService, never()).deleteDeviceTokens(anyList());
+	}
+
+	@Test
+	@DisplayName("send도 결과가 토큰보다 짧으면 INVALID_TOKEN 결과가 있어도 토큰을 삭제하지 않고 예외도 던지지 않는다")
+	void sendDoesNotDeleteWhenResultsAreShorterThanTokens() {
+		NotificationService notificationService = notificationService();
+		NotificationPayload payload = somePayload();
+		givenSavedWithTokens(payload, new DeviceTokenTarget(1L, "token-1"), new DeviceTokenTarget(2L, "token-2"));
+		when(pushSender.send(anyList(), any()))
+				.thenReturn(List.of(PushResult.invalidToken("UNREGISTERED", "unregistered")));
+
+		notificationService.send(1L, payload);
+
+		verify(pushSender).send(anyList(), any());
+		verify(notificationPersistService, never()).deleteDeviceTokens(anyList());
+	}
+
+	@Test
+	@DisplayName("send도 결과가 토큰보다 길면 INVALID_TOKEN 결과가 있어도 토큰을 삭제하지 않고 예외도 던지지 않는다")
+	void sendDoesNotDeleteWhenResultsAreLongerThanTokens() {
+		NotificationService notificationService = notificationService();
+		NotificationPayload payload = somePayload();
+		givenSavedWithTokens(payload, new DeviceTokenTarget(1L, "token-1"));
+		when(pushSender.send(anyList(), any()))
+				.thenReturn(List.of(
+						PushResult.invalidToken("UNREGISTERED", "unregistered"),
+						PushResult.invalidToken("UNREGISTERED", "unregistered")
+				));
+
+		notificationService.send(1L, payload);
+
+		verify(pushSender).send(anyList(), any());
+		verify(notificationPersistService, never()).deleteDeviceTokens(anyList());
+	}
+
+	@Test
 	@DisplayName("sendPushOnly는 토큰이 없으면 발송하지 않는다")
 	void sendPushOnlyDoesNotSendWhenNoDeviceTokens() {
 		NotificationService notificationService = notificationService();
 		when(pushSender.isAvailable()).thenReturn(true);
 
-		notificationService.sendPushOnly(1L, List.of(), somePayload());
+		notificationService.sendPushOnly(List.of(), somePayload());
 
 		verify(pushSender, never()).send(anyList(), any());
 		verify(notificationPersistService, never()).deleteDeviceTokens(anyList());
@@ -351,7 +444,7 @@ class NotificationServiceTest extends UnitTest {
 		NotificationService notificationService = notificationService();
 		when(pushSender.isAvailable()).thenReturn(false);
 
-		notificationService.sendPushOnly(1L, List.of(new DeviceTokenTarget(1L, "token-1")), somePayload());
+		notificationService.sendPushOnly(List.of(new PushTarget(1L, 1L, "token-1")), somePayload());
 
 		verify(pushSender, never()).send(anyList(), any());
 		verify(notificationPersistService, never()).deleteDeviceTokens(anyList());

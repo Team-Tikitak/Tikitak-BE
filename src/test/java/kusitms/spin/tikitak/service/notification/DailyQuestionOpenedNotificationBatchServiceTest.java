@@ -18,7 +18,7 @@ import kusitms.spin.tikitak.repository.notification.projection.DeviceTokenRow;
 import kusitms.spin.tikitak.repository.team.TeamMemberRepository;
 import kusitms.spin.tikitak.service.me.DefaultProfileImageResolver;
 import kusitms.spin.tikitak.service.media.ImageUrlResolver;
-import kusitms.spin.tikitak.service.notification.NotificationPersistService.DeviceTokenTarget;
+import kusitms.spin.tikitak.service.notification.NotificationService.PushTarget;
 import kusitms.spin.tikitak.service.notification.push.PushMessage;
 import kusitms.spin.tikitak.service.notification.push.PushResult;
 import kusitms.spin.tikitak.service.notification.push.PushSender;
@@ -30,9 +30,11 @@ import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.springframework.scheduling.annotation.Scheduled;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.LongStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -70,8 +72,8 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 	private final SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
 
 	@Test
-	@DisplayName("토큰이 있는 받는 사람마다 공통 문구의 DAILY_QUESTION_OPENED 푸시를 그 회원의 토큰으로 한 번씩 보낸다")
-	void sendsCommonPayloadToEachRecipientOnce() {
+	@DisplayName("청크 안 회원들의 토큰을 회원 순서대로 한 묶음에 모아 공통 문구의 DAILY_QUESTION_OPENED 푸시를 한 번 보낸다")
+	void sendsCommonPayloadToChunkRecipientsInOneBundle() {
 		givenPushAvailable();
 		givenCount(3L);
 		givenPage(0L, 1000, List.of(1L, 2L, 3L));
@@ -81,14 +83,14 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 		batchService(1000).sendDailyQuestionOpenedNotifications();
 
 		ArgumentCaptor<NotificationPayload> payloadCaptor = ArgumentCaptor.forClass(NotificationPayload.class);
-		InOrder inOrder = inOrder(notificationService);
-		inOrder.verify(notificationService).sendPushOnly(eq(1L),
-				eq(List.of(new DeviceTokenTarget(11L, "t-11"), new DeviceTokenTarget(12L, "t-12"))),
+		verify(notificationService).sendPushOnly(
+				eq(List.of(
+						new PushTarget(1L, 11L, "t-11"),
+						new PushTarget(1L, 12L, "t-12"),
+						new PushTarget(2L, 21L, "t-21"),
+						new PushTarget(3L, 31L, "t-31")
+				)),
 				payloadCaptor.capture());
-		inOrder.verify(notificationService).sendPushOnly(eq(2L),
-				eq(List.of(new DeviceTokenTarget(21L, "t-21"))), payloadCaptor.capture());
-		inOrder.verify(notificationService).sendPushOnly(eq(3L),
-				eq(List.of(new DeviceTokenTarget(31L, "t-31"))), payloadCaptor.capture());
 		verify(notificationService, never()).send(any(), any());
 
 		NotificationPayload expected = NotificationPayload.builder()
@@ -100,10 +102,82 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 				.build();
 		// NotificationPayload에 equals가 없어 필드 전체를 재귀 비교한다.
 		assertThat(payloadCaptor.getAllValues())
-				.hasSize(3)
+				.hasSize(1)
 				.allSatisfy(payload -> assertThat(payload).usingRecursiveComparison().isEqualTo(expected));
 		assertThat(sendCount("success")).isEqualTo(3.0);
 		assertThat(sendCount("failure")).isEqualTo(0.0);
+		assertThat(pushCalls()).isEqualTo(1.0);
+	}
+
+	@Test
+	@DisplayName("(a)(e) 다음 회원을 넣으면 토큰 합이 500을 넘을 때 회원을 쪼개지 않고 그 전까지를 한 묶음으로 보내고, push.calls는 묶음 수다")
+	void splitsBundleWithoutSplittingMemberWhenTokensExceed500() {
+		givenPushAvailable();
+		givenCount(3L);
+		givenPage(0L, 1000, List.of(1L, 2L, 3L));
+		givenTokens(List.of(1L, 2L, 3L), concat(rows(1L, 300), rows(2L, 201), rows(3L, 100)));
+
+		batchService(1000).sendDailyQuestionOpenedNotifications();
+
+		InOrder inOrder = inOrder(notificationService);
+		inOrder.verify(notificationService).sendPushOnly(eq(targets(1L, 300)), any());
+		inOrder.verify(notificationService).sendPushOnly(eq(concat(targets(2L, 201), targets(3L, 100))), any());
+		verify(notificationService, times(2)).sendPushOnly(anyList(), any());
+		assertThat(sendCount("success")).isEqualTo(3.0);
+		assertThat(sendCount("failure")).isEqualTo(0.0);
+		assertThat(pushCalls()).isEqualTo(2.0);
+	}
+
+	@Test
+	@DisplayName("(b) 토큰 합이 정확히 500이면 한 묶음이고, 1개를 더하는 다음 회원부터 새 묶음이다")
+	void keepsExactly500TokensInOneBundle() {
+		givenPushAvailable();
+		givenCount(3L);
+		givenPage(0L, 1000, List.of(1L, 2L, 3L));
+		givenTokens(List.of(1L, 2L, 3L), concat(rows(1L, 300), rows(2L, 200), rows(3L, 1)));
+
+		batchService(1000).sendDailyQuestionOpenedNotifications();
+
+		List<PushTarget> first = concat(targets(1L, 300), targets(2L, 200));
+		assertThat(first).hasSize(500);
+		InOrder inOrder = inOrder(notificationService);
+		inOrder.verify(notificationService).sendPushOnly(eq(first), any());
+		inOrder.verify(notificationService).sendPushOnly(eq(targets(3L, 1)), any());
+		verify(notificationService, times(2)).sendPushOnly(anyList(), any());
+		assertThat(sendCount("success")).isEqualTo(3.0);
+		assertThat(pushCalls()).isEqualTo(2.0);
+	}
+
+	@Test
+	@DisplayName("(d)(e) 한 묶음이 예외를 던지면 그 묶음 회원 수만큼 failure로 세고 다음 묶음을 보내며, push.calls는 실패한 묶음까지 센다")
+	void countsFailedBundleMembersAsFailureAndContinuesWithNextBundle() {
+		givenPushAvailable();
+		givenCount(5L);
+		givenPage(0L, 1000, List.of(1L, 2L, 3L, 4L, 5L));
+		givenTokens(List.of(1L, 2L, 3L, 4L, 5L),
+				concat(rows(1L, 300), rows(2L, 250), rows(3L, 250), rows(4L, 300)));
+		List<PushTarget> firstBundle = targets(1L, 300);
+		List<PushTarget> failingBundle = concat(targets(2L, 250), targets(3L, 250));
+		List<PushTarget> lastBundle = targets(4L, 300);
+		// strict stub의 인자 불일치 예외(PotentialStubbingProblem)가 배치의 catch에 삼켜지지 않도록 모든 호출을 한 stub으로 받는다.
+		willAnswer(invocation -> {
+			if (failingBundle.equals(invocation.getArgument(0))) {
+				throw new RuntimeException("boom");
+			}
+			return null;
+		}).given(notificationService).sendPushOnly(any(), any());
+
+		batchService(1000).sendDailyQuestionOpenedNotifications();
+
+		InOrder inOrder = inOrder(notificationService);
+		inOrder.verify(notificationService).sendPushOnly(eq(firstBundle), any(NotificationPayload.class));
+		inOrder.verify(notificationService).sendPushOnly(eq(failingBundle), any(NotificationPayload.class));
+		inOrder.verify(notificationService).sendPushOnly(eq(lastBundle), any(NotificationPayload.class));
+		verify(notificationService, times(3)).sendPushOnly(anyList(), any());
+		// 회원 1, 4는 묶음 성공, 토큰 없는 회원 5는 발송 없이 성공, 실패 묶음의 회원 2, 3은 실패
+		assertThat(sendCount("success")).isEqualTo(3.0);
+		assertThat(sendCount("failure")).isEqualTo(2.0);
+		assertThat(pushCalls()).isEqualTo(3.0);
 	}
 
 	@Test
@@ -133,8 +207,15 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 				MemberStatus.ACTIVE, TeamMemberStatus.ACTIVE, TeamStatus.ACTIVE, 40L, 2);
 		inOrder.verify(deviceTokenRepository).findTokenRowsByMemberIds(List.of(50L));
 		verifyNoMoreInteractions(teamMemberRepository, deviceTokenRepository);
-		verify(notificationService, times(5)).sendPushOnly(anyLong(), anyList(), any());
+		InOrder sendOrder = inOrder(notificationService);
+		sendOrder.verify(notificationService).sendPushOnly(
+				eq(List.of(new PushTarget(10L, 1L, "t-1"), new PushTarget(20L, 2L, "t-2"))), any());
+		sendOrder.verify(notificationService).sendPushOnly(
+				eq(List.of(new PushTarget(30L, 3L, "t-3"), new PushTarget(40L, 4L, "t-4"))), any());
+		sendOrder.verify(notificationService).sendPushOnly(eq(List.of(new PushTarget(50L, 5L, "t-5"))), any());
+		verify(notificationService, times(3)).sendPushOnly(anyList(), any());
 		assertThat(sendCount("success")).isEqualTo(5.0);
+		assertThat(pushCalls()).isEqualTo(3.0);
 		assertThat(timer("notification.batch.recipient.query.duration").count()).isEqualTo(3L);
 		assertThat(timer("notification.batch.send.duration").count()).isEqualTo(3L);
 		assertThat(timer("notification.batch.duration").count()).isEqualTo(1L);
@@ -154,25 +235,28 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 		verify(teamMemberRepository, times(2)).findDistinctMemberIdsWithActiveMembership(
 				any(), any(), any(), anyLong(), anyInt());
 		verify(deviceTokenRepository, times(1)).findTokenRowsByMemberIds(anyList());
+		verify(notificationService, never()).sendPushOnly(anyList(), any());
 		assertThat(sendCount("success")).isEqualTo(2.0);
+		assertThat(pushCalls()).isEqualTo(0.0);
 		assertThat(timer("notification.batch.recipient.query.duration").count()).isEqualTo(2L);
 		assertThat(timer("notification.batch.send.duration").count()).isEqualTo(1L);
 	}
 
 	@Test
-	@DisplayName("토큰이 0개인 회원은 발송기를 부르지 않고 success로 센다")
+	@DisplayName("(c) 토큰이 0개인 회원은 묶음에 넣지 않고 발송 없이 success로 센다")
 	void countsMemberWithoutTokensAsSuccessWithoutSending() {
 		givenPushAvailable();
-		givenCount(2L);
-		givenPage(0L, 1000, List.of(1L, 2L));
-		givenTokens(List.of(1L, 2L), row(21L, 2L, "t-21"));
+		givenCount(3L);
+		givenPage(0L, 1000, List.of(1L, 2L, 3L));
+		givenTokens(List.of(1L, 2L, 3L), row(21L, 2L, "t-21"));
 
 		batchService(1000).sendDailyQuestionOpenedNotifications();
 
-		verify(notificationService, never()).sendPushOnly(eq(1L), anyList(), any());
-		verify(notificationService).sendPushOnly(eq(2L), eq(List.of(new DeviceTokenTarget(21L, "t-21"))), any());
-		assertThat(sendCount("success")).isEqualTo(2.0);
+		verify(notificationService).sendPushOnly(eq(List.of(new PushTarget(2L, 21L, "t-21"))), any());
+		verify(notificationService, times(1)).sendPushOnly(anyList(), any());
+		assertThat(sendCount("success")).isEqualTo(3.0);
 		assertThat(sendCount("failure")).isEqualTo(0.0);
+		assertThat(pushCalls()).isEqualTo(1.0);
 	}
 
 	@Test
@@ -188,9 +272,8 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 
 		batchService(2).sendDailyQuestionOpenedNotifications();
 
-		verify(notificationService, never()).sendPushOnly(eq(1L), anyList(), any());
-		verify(notificationService, never()).sendPushOnly(eq(2L), anyList(), any());
-		verify(notificationService).sendPushOnly(eq(3L), eq(List.of(new DeviceTokenTarget(31L, "t-31"))), any());
+		verify(notificationService).sendPushOnly(eq(List.of(new PushTarget(3L, 31L, "t-31"))), any());
+		verify(notificationService, times(1)).sendPushOnly(anyList(), any());
 		verify(teamMemberRepository).findDistinctMemberIdsWithActiveMembership(
 				MemberStatus.ACTIVE, TeamMemberStatus.ACTIVE, TeamStatus.ACTIVE, 2L, 2);
 		assertThat(sendCount("success")).isEqualTo(1.0);
@@ -215,35 +298,11 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 				.isInstanceOf(RuntimeException.class)
 				.hasMessage("page query failed");
 
-		verify(notificationService).sendPushOnly(eq(1L), anyList(), any());
-		verify(notificationService).sendPushOnly(eq(2L), anyList(), any());
+		verify(notificationService).sendPushOnly(
+				eq(List.of(new PushTarget(1L, 11L, "t-11"), new PushTarget(2L, 21L, "t-21"))), any());
+		verify(notificationService, times(1)).sendPushOnly(anyList(), any());
 		verify(deviceTokenRepository, times(1)).findTokenRowsByMemberIds(anyList());
 		assertThat(meterRegistry.find("notification.batch.duration").timer()).isNull();
-	}
-
-	@Test
-	@DisplayName("회원 한 명의 발송이 예외를 던져도 뒤 회원에게 계속 보내고 성공/실패를 따로 센다")
-	void continuesAfterSendFailureAndCountsResults() {
-		givenPushAvailable();
-		givenCount(3L);
-		givenPage(0L, 1000, List.of(1L, 2L, 3L));
-		givenTokens(List.of(1L, 2L, 3L), row(11L, 1L, "t-11"), row(21L, 2L, "t-21"), row(31L, 3L, "t-31"));
-		// strict stub의 인자 불일치 예외(PotentialStubbingProblem)가 배치의 catch에 삼켜지지 않도록 모든 호출을 한 stub으로 받는다.
-		willAnswer(invocation -> {
-			if (Long.valueOf(2L).equals(invocation.getArgument(0))) {
-				throw new RuntimeException("boom");
-			}
-			return null;
-		}).given(notificationService).sendPushOnly(any(), any(), any());
-
-		batchService(1000).sendDailyQuestionOpenedNotifications();
-
-		InOrder inOrder = inOrder(notificationService);
-		inOrder.verify(notificationService).sendPushOnly(eq(1L), anyList(), any(NotificationPayload.class));
-		inOrder.verify(notificationService).sendPushOnly(eq(2L), anyList(), any(NotificationPayload.class));
-		inOrder.verify(notificationService).sendPushOnly(eq(3L), anyList(), any(NotificationPayload.class));
-		assertThat(sendCount("success")).isEqualTo(2.0);
-		assertThat(sendCount("failure")).isEqualTo(1.0);
 	}
 
 	@Test
@@ -254,7 +313,7 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 		batchService(1000).sendDailyQuestionOpenedNotifications();
 
 		verifyNoInteractions(teamMemberRepository, deviceTokenRepository);
-		verify(notificationService, never()).sendPushOnly(any(), any(), any());
+		verify(notificationService, never()).sendPushOnly(any(), any());
 		verify(notificationService, never()).send(any(), any());
 		assertThat(meterRegistry.getMeters()).isEmpty();
 	}
@@ -269,7 +328,7 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 		batchService(1000).sendDailyQuestionOpenedNotifications();
 
 		verifyNoInteractions(deviceTokenRepository);
-		verify(notificationService, never()).sendPushOnly(any(), any(), any());
+		verify(notificationService, never()).sendPushOnly(any(), any());
 		DistributionSummary recipients = meterRegistry.get("notification.batch.recipients")
 				.tag("type", TYPE)
 				.summary();
@@ -313,7 +372,7 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 		verify(teamMemberRepository, never()).findDistinctMemberIdsWithActiveMembership(
 				any(), any(), any(), anyLong(), anyInt());
 		verifyNoInteractions(deviceTokenRepository);
-		verify(notificationService, never()).sendPushOnly(any(), any(), any());
+		verify(notificationService, never()).sendPushOnly(any(), any());
 		assertThat(meterRegistry.getMeters()).isEmpty();
 	}
 
@@ -400,7 +459,34 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 	}
 
 	private void givenTokens(List<Long> memberIds, DeviceTokenRow... rows) {
-		given(deviceTokenRepository.findTokenRowsByMemberIds(memberIds)).willReturn(Arrays.asList(rows));
+		givenTokens(memberIds, Arrays.asList(rows));
+	}
+
+	private void givenTokens(List<Long> memberIds, List<DeviceTokenRow> rows) {
+		given(deviceTokenRepository.findTokenRowsByMemberIds(memberIds)).willReturn(rows);
+	}
+
+	/** 회원 한 명의 토큰 행 {@code count}개. 토큰 id는 회원 id * 1000 + 순번, 토큰 문자열은 "t-회원-순번". */
+	private static List<DeviceTokenRow> rows(long memberId, int count) {
+		return LongStream.rangeClosed(1, count)
+				.mapToObj(i -> row(memberId * 1000 + i, memberId, "t-" + memberId + "-" + i))
+				.toList();
+	}
+
+	/** {@link #rows}와 같은 규칙으로 만든 기대 발송 대상. */
+	private static List<PushTarget> targets(long memberId, int count) {
+		return LongStream.rangeClosed(1, count)
+				.mapToObj(i -> new PushTarget(memberId, memberId * 1000 + i, "t-" + memberId + "-" + i))
+				.toList();
+	}
+
+	@SafeVarargs
+	private static <T> List<T> concat(List<T>... lists) {
+		List<T> result = new ArrayList<>();
+		for (List<T> list : lists) {
+			result.addAll(list);
+		}
+		return result;
 	}
 
 	private static DeviceTokenRow row(Long id, Long memberId, String fcmToken) {
@@ -428,6 +514,13 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 				.tag("result", result)
 				.counter();
 		return counter.count();
+	}
+
+	private double pushCalls() {
+		return meterRegistry.get("notification.batch.push.calls")
+				.tag("type", TYPE)
+				.counter()
+				.count();
 	}
 
 	private Timer timer(String name) {
