@@ -25,7 +25,7 @@
 - `service/notification/push/LoadTestPushSender`
   - `@Component @Profile("loadtest & !prod") @Primary`. 프로필 식은 `LoadTestConfig.PROFILE` 상수 하나로 모든 측정 전용 빈이 같이 쓴다.
   - `isAvailable()`은 항상 true. 빈 입력이면 `List.of()`.
-  - `send` 호출(회원 한 명)마다 `loadtest.push.delay-ms`만큼 한 번 쉰다. FCM `sendEach` 한 번의 왕복을 흉내 낸다.
+  - `send` 호출(회원 한 명)마다 `loadtest.push.delay-ms`만큼 한 번 쉰다. FCM `sendEach` 한 번의 왕복을 흉내 낸다. (#239에서 바뀜: 배치가 토큰 500개 이하 묶음마다 `send`를 부르므로 지연은 "발송 1회"당이다. [2026-11-30-push-bundle-send](2026-11-30-push-bundle-send.md))
   - 토큰마다 (토큰 문자열 + `seed`) 해시로 [0, 1) 값을 만들어 `invalid-token-rate` 미만이면 `INVALID_TOKEN`, `invalid-token-rate + failure-rate` 미만이면 `FAILED`, 나머지는 `SUCCESS`. 같은 입력이면 같은 결과이고, 결과는 입력과 크기·순서가 같다.
   - 쉬는 중 인터럽트되면 플래그를 복원하고 전부 `FAILED`를 돌려준다(service 패키지라 raw 런타임 예외를 만들지 않는다, ArchUnit C9).
   - 토큰별 결과를 Micrometer 카운터 `loadtest.push.results{status}`로 센다. 배치 지표 `notification.batch.sends`는 토큰별 `FAILED`도 success로 세므로 실패율은 이 카운터로 본다.
@@ -54,6 +54,6 @@
 
 ## 트레이드오프 / 남은 리스크
 - 운영의 `SPRING_PROFILES_ACTIVE` 실제 값은 GitOps 저장소에 있어 **미확인**이다. `!prod` 조건은 운영이 `prod` 프로필을 쓴다는 전제이고, 이는 `application-prod.yaml`이 있다는 점으로 추정한 것이다. 운영이 `prod` 없이 `loadtest`를 켜는 경우는 막지 못한다.
-- 가짜 발송기의 지연은 회원 단위 한 번이다. 실제 FCM의 토큰 수별 지연, 동시성 제한, 전송 한도는 흉내 내지 않는다.
+- 가짜 발송기의 지연은 회원 단위 한 번이다. 실제 FCM의 토큰 수별 지연, 동시성 제한, 전송 한도는 흉내 내지 않는다. (#239에서 바뀜: 지연은 발송 1회당이고, 500개 초과 입력은 IAE로 전송 한도만 흉내 낸다. [2026-11-30-push-bundle-send](2026-11-30-push-bundle-send.md))
 - 배치 지표 `notification.batch.sends`는 토큰별 실패를 구분하지 않는다. 측정 결과의 실패율은 `loadtest.push.results`로만 읽는다.
-- `handleResults`가 결과 길이를 검증하지 않는 문제는 이번 범위 밖이다(별도 이슈). 가짜 발송기는 크기·순서 규약을 테스트로 고정했다.
+- `handleResults`가 결과 길이를 검증하지 않는 문제는 이번 범위 밖이다(별도 이슈). 가짜 발송기는 크기·순서 규약을 테스트로 고정했다. (#239에서 바뀜: 길이가 다르면 삭제 없이 error 로그. [2026-11-30-push-bundle-send](2026-11-30-push-bundle-send.md))

@@ -18,7 +18,7 @@
 #   bash loadtest/scripts/run-batch-measure.sh --delay-ms 0 --failure-rate 0.01 --invalid-token-rate 0.005 --seed 7
 #
 # 가짜 발송기 설정(우선순위: 인자 > 셸 env > loadtest/.env > 기본값)
-#   --delay-ms N              / LOADTEST_PUSH_DELAY_MS            send() 호출(회원 한 명)마다 쉬는 ms. 기본 0
+#   --delay-ms N              / LOADTEST_PUSH_DELAY_MS            send() 호출(발송) 1회당 쉬는 ms. 토큰 수와 무관. 기본 0
 #   --failure-rate X          / LOADTEST_PUSH_FAILURE_RATE        토큰별 FAILED 비율 0~1. 기본 0
 #   --invalid-token-rate X    / LOADTEST_PUSH_INVALID_TOKEN_RATE  토큰별 INVALID_TOKEN 비율 0~1. 기본 0
 #   --seed N                  / LOADTEST_PUSH_SEED                토큰별 결과 해시 시드(정수). 기본 0
@@ -438,6 +438,7 @@ RECIPIENT_ROWS="$(sed -n '/== 배치가 받는 사람 수/,/^(/p' "$PREFIX-seed.
 	echo "send_duration_seconds_sum=$(prom_value '^notification_batch_send_duration_seconds_sum')"
 	echo "batch_sends_success=$(prom_value '^notification_batch_sends_total.*result="success"')"
 	echo "batch_sends_failure=$(prom_value '^notification_batch_sends_total.*result="failure"')"
+	echo "batch_push_calls=$(prom_value '^notification_batch_push_calls_total')"
 	echo "push_results_success=$(prom_value '^loadtest_push_results_total.*status="SUCCESS"')"
 	echo "push_results_failed=$(prom_value '^loadtest_push_results_total.*status="FAILED"')"
 	echo "push_results_invalid_token=$(prom_value '^loadtest_push_results_total.*status="INVALID_TOKEN"')"
