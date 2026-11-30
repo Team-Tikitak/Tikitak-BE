@@ -36,6 +36,8 @@
 | 토큰 IN 조회 실패 | 회원 단위 send 안에서 실패, 그 회원만 failure | 그 청크의 회원 전원을 failure로 세고 error 로그를 남긴 뒤 다음 청크로 진행 |
 | 발송기 예외, 무효 토큰 삭제 실패 | 그 회원만 failure, 계속 진행 | 같음 |
 | UNREGISTERED 토큰 | 그 토큰을 별도 트랜잭션으로 삭제 | 같음 |
+| `recipientCount`(started·completed 로그, `notification.batch.recipients`)와 처리 수 | 시작 때 읽은 전체 목록의 크기라 success + failure와 항상 같음 | 시작 시점 count 쿼리 값. 배치 도중 회원·멤버십·팀 상태가 바뀌면 실제 처리 수(completed 로그의 success + failure)와 다를 수 있음(2026-11-30 critic 지적 반영) |
+| 배치 도중 팀 탈퇴·멤버십·팀 비활성화 | 시작 때 전체 목록을 읽고 발송 때는 회원 상태만 다시 확인. 멤버십·팀 변경은 배치가 끝날 때까지(10만 기준 약 21분) 반영되지 않음 | 반영되지 않는 틈이 청크 하나를 처리하는 시간으로 줄어듦. 발송 직전 재검증은 하지 않음(#239 묶음 발송과 충돌) |
 | 트랜잭션 | 회원마다 쓰기 트랜잭션 1개 | 청크마다 읽기 2회(Spring Data 기본 readOnly). 쓰기 트랜잭션은 무효 토큰 삭제 때만 열림. 커밋 실패 경로는 삭제 트랜잭션뿐이고 지금과 같음 |
 
 리스너 5곳의 `NotificationService.send` 경로: **변경 없음**.
