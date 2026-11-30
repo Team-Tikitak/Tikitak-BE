@@ -85,6 +85,37 @@ public class NotificationService {
 		handleResults(memberId, deviceTokens, results);
 	}
 
+	/**
+	 * 푸시 발송기를 쓸 수 있는지(FCM 설정 여부). 대량 배치가 대상 조회 전에 확인한다.
+	 */
+	public boolean isPushAvailable() {
+		return pushSender.isAvailable();
+	}
+
+	/**
+	 * 알림을 저장하지 않고 이미 조회한 디바이스 토큰으로 푸시만 보낸다. data에는 notificationId 없이 type만 넣는다.
+	 * 회원 상태를 다시 확인하지 않으므로, 호출하는 쪽이 활성 회원의 토큰만 넘긴다.
+	 * {@link #send}와 같은 이유로 NOT_SUPPORTED를 명시하고, 무효 토큰 삭제만 {@link NotificationPersistService}의 트랜잭션에서 한다.
+	 */
+	@Transactional(propagation = Propagation.NOT_SUPPORTED)
+	public void sendPushOnly(Long memberId, List<DeviceTokenTarget> deviceTokens, NotificationPayload payload) {
+		if (!pushSender.isAvailable()) {
+			log.warn("FCM이 설정되지 않아 알림을 전송하지 않습니다. memberId={}, type={}", memberId, payload.getType());
+			return;
+		}
+		if (deviceTokens.isEmpty()) {
+			return;
+		}
+
+		List<String> fcmTokens = deviceTokens.stream()
+				.map(DeviceTokenTarget::fcmToken)
+				.toList();
+		PushMessage message = toPushMessage(payload, null);
+
+		List<PushResult> results = pushSender.send(fcmTokens, message);
+		handleResults(memberId, deviceTokens, results);
+	}
+
 	private PushMessage toPushMessage(NotificationPayload payload, Long notificationId) {
 		Map<String, String> data = new HashMap<>(payload.getData());
 		data.put("type", payload.getType().name());

@@ -2,6 +2,7 @@ package kusitms.spin.tikitak.global.config;
 
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import kusitms.spin.tikitak.repository.notification.MemberDeviceTokenRepository;
 import kusitms.spin.tikitak.repository.team.TeamMemberRepository;
 import kusitms.spin.tikitak.service.notification.DailyQuestionOpenedNotificationBatchService;
 import kusitms.spin.tikitak.service.notification.NotificationService;
@@ -34,6 +35,7 @@ class DailyQuestionOpenedNotificationPropertiesTest extends UnitTest {
 	private final ApplicationContextRunner schedulingRunner = new ApplicationContextRunner()
 			.withUserConfiguration(PropertiesOnlyConfig.class, SchedulingConfig.class)
 			.withBean(TeamMemberRepository.class, () -> mock(TeamMemberRepository.class))
+			.withBean(MemberDeviceTokenRepository.class, () -> mock(MemberDeviceTokenRepository.class))
 			.withBean(NotificationService.class, () -> mock(NotificationService.class))
 			.withBean(MeterRegistry.class, SimpleMeterRegistry::new)
 			.withBean(DailyQuestionOpenedNotificationBatchService.class);
@@ -72,6 +74,45 @@ class DailyQuestionOpenedNotificationPropertiesTest extends UnitTest {
 
 					assertThat(context.getBean(DailyQuestionOpenedNotificationProperties.class).cron())
 							.isEqualTo("0 30 9 * * *");
+				});
+	}
+
+	@Test
+	@DisplayName("chunk-size 키가 없으면 바인딩된 빈의 chunkSize는 1000이다")
+	void bindsDefaultChunkSizeWhenKeyIsAbsent() {
+		propertiesRunner.run(context -> {
+			assertThat(context).hasNotFailed();
+
+			assertThat(context.getBean(DailyQuestionOpenedNotificationProperties.class).chunkSize())
+					.isEqualTo(1000);
+		});
+	}
+
+	@Test
+	@DisplayName("chunk-size가 1 미만이면 바인딩된 빈의 chunkSize는 1000이다")
+	void bindsDefaultChunkSizeWhenValueIsLessThanOne() {
+		for (String value : List.of("0", "-5")) {
+			propertiesRunner
+					.withPropertyValues("notification.daily-question-opened.chunk-size=" + value)
+					.run(context -> {
+						assertThat(context).hasNotFailed();
+
+						assertThat(context.getBean(DailyQuestionOpenedNotificationProperties.class).chunkSize())
+								.isEqualTo(1000);
+					});
+		}
+	}
+
+	@Test
+	@DisplayName("chunk-size가 있으면 바인딩된 빈이 그 값을 갖는다")
+	void bindsGivenChunkSize() {
+		propertiesRunner
+				.withPropertyValues("notification.daily-question-opened.chunk-size=1")
+				.run(context -> {
+					assertThat(context).hasNotFailed();
+
+					assertThat(context.getBean(DailyQuestionOpenedNotificationProperties.class).chunkSize())
+							.isEqualTo(1);
 				});
 	}
 
