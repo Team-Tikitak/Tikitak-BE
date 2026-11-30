@@ -31,7 +31,7 @@
 - **알림함에 남길 가치가 없다.** 매일 같은 문구("오늘의 질문이 도착했어요")이고, 오늘의 질문은 홈 화면에서 바로 보인다.
 - **안 읽은 수를 오염시킨다.** 저장하면 매일 1건씩 안 읽은 알림이 늘어, 개인 알림(댓글·태그 등)이 왔는지 안 읽은 수로 알기 어려워진다.
 - **저장량.** 100만 명이면 하루 약 100만 행, 1년이면 약 3.65억 행이 쌓인다(계산: 1,000,000 × 365). 정리 배치가 없다.
-- **속도.** 저장을 빼면 회원당 INSERT와 FK 검사, 회원 재조회, 회원별 트랜잭션이 사라진다. 청크 조회와 함께 측정한 10만 명 결과는 8.904초(초당 11,258.2명, 베이스라인의 144.5배)다. 1회 측정이고 외부 부하 판정은 POSSIBLE이다(`loadtest/results/2026-11-29-daily-question-push-only.md`). 저장 제거와 청크 조회의 몫을 따로 재지는 않았다.
+- **속도.** 저장을 빼면 회원당 INSERT와 FK 검사, 회원 재조회, 회원별 트랜잭션이 사라진다. 청크 조회와 함께 측정한 10만 명 결과는 8.904초(초당 11,258.2명, 베이스라인의 144.5배)다. 1회 측정이고 외부 부하 판정은 POSSIBLE이다(`loadtest/results/2026-11-29-daily-question-push-only.md`). 저장 제거와 청크 조회의 몫을 따로 재지는 않았다. 키셋 쿼리를 고친 뒤(같은 PR 커밋 3) 10만은 8.257초(초당 12,140.4명, 155.9배)다(결과 문서 10절).
 - **운영에 정리할 행이 없다.** `origin/main`(2026-11-29 fetch, `9723573`)에는 배치 서비스 파일이 없고(`git cat-file -e origin/main:src/main/java/kusitms/spin/tikitak/service/notification/DailyQuestionOpenedNotificationBatchService.java` 실패), `git grep DAILY_QUESTION_OPENED origin/main -- src/` 결과가 0건이다. `origin/main`의 `NotificationType`은 `FEED_COMMENT`, `FEED_COMMENT_REPLIED`, `DAILY_QUESTION_UPLOADED` 3개뿐이다. 운영 DB에 이 타입의 행이 생긴 적이 없다고 본다(운영 DB를 직접 조회하지는 않았다).
 
 ## 트레이드오프 / 남은 리스크

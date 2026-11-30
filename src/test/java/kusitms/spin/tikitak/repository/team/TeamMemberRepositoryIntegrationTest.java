@@ -9,14 +9,19 @@ import kusitms.spin.tikitak.domain.team.enums.TeamMemberRole;
 import kusitms.spin.tikitak.domain.team.enums.TeamMemberStatus;
 import kusitms.spin.tikitak.domain.team.enums.TeamStatus;
 import kusitms.spin.tikitak.support.IntegrationTest;
+import org.hibernate.resource.jdbc.spi.StatementInspector;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.test.context.TestPropertySource;
 
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+@TestPropertySource(properties = "spring.jpa.properties.hibernate.session_factory.statement_inspector="
+		+ "kusitms.spin.tikitak.repository.team.TeamMemberRepositoryIntegrationTest$CapturingStatementInspector")
 class TeamMemberRepositoryIntegrationTest extends IntegrationTest {
 
 	@Autowired
@@ -222,6 +227,20 @@ class TeamMemberRepositoryIntegrationTest extends IntegrationTest {
 		)).isEqualTo(5L);
 	}
 
+	@Test
+	@DisplayName("키셋 페이지 SQL은 team_member.member_id에도 afterMemberId 범위 조건을 건다(회원 id 인덱스 범위 스캔용)")
+	void findDistinctMemberIdsWithActiveMembershipPutsRangeConditionOnTeamMemberColumn() {
+		CapturingStatementInspector.clear();
+
+		page(0L, 10);
+
+		// m.id 조건만 있으면 PostgreSQL이 team_member 인덱스를 처음부터 읽는다. tm.member.id로 쓰면 Hibernate가 m.id로 바꾼다.
+		assertThat(CapturingStatementInspector.statements())
+				.filteredOn(sql -> sql.startsWith("select distinct") && sql.contains("fetch first"))
+				.singleElement()
+				.satisfies(sql -> assertThat(sql).containsPattern("\\btm\\w*\\.member_id\\s*>\\s*\\?"));
+	}
+
 	private List<Long> page(Long afterMemberId, int size) {
 		return teamMemberRepository.findDistinctMemberIdsWithActiveMembership(
 				MemberStatus.ACTIVE,
@@ -285,4 +304,25 @@ class TeamMemberRepositoryIntegrationTest extends IntegrationTest {
 				.build();
 	}
 
+	/**
+	 * Hibernate가 만든 SQL을 모은다. 결과가 같은 두 쿼리(조건이 어느 컬럼에 붙는지)를 구분하려고 쓴다.
+	 */
+	public static class CapturingStatementInspector implements StatementInspector {
+
+		private static final List<String> STATEMENTS = new CopyOnWriteArrayList<>();
+
+		static void clear() {
+			STATEMENTS.clear();
+		}
+
+		static List<String> statements() {
+			return List.copyOf(STATEMENTS);
+		}
+
+		@Override
+		public String inspect(String sql) {
+			STATEMENTS.add(sql);
+			return sql;
+		}
+	}
 }

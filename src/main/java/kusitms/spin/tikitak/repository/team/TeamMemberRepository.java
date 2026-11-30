@@ -206,6 +206,12 @@ public interface TeamMemberRepository extends JpaRepository<TeamMember, Long>, D
 
 	/**
 	 * 회원 id 키셋 페이지. {@code afterMemberId}보다 큰 회원 id를 오름차순으로 최대 {@code size}개 준다.
+	 * <p>
+	 * {@code fk(tm.member) > :afterMemberId}는 {@code m.id > :afterMemberId}와 같은 조건이지만 일부러 함께 둔다.
+	 * PostgreSQL은 조인 등식을 따라 범위 조건을 옮기지 않으므로, 이 조건이 없으면
+	 * {@code idx_team_member_member_status_team (member_id, status, team_id)}를 처음부터 읽어 뒤 페이지일수록 느려진다.
+	 * {@code tm.member.id}로 쓰면 Hibernate가 {@code join tm.member m}을 재사용해 {@code m1_0.id}로 바꾸므로,
+	 * {@code team_member.member_id} 컬럼을 가리키는 {@code fk()}를 쓴다.
 	 */
 	@Query("""
 			select distinct m.id
@@ -216,6 +222,7 @@ public interface TeamMemberRepository extends JpaRepository<TeamMember, Long>, D
 				and tm.status = :teamMemberStatus
 				and t.status = :teamStatus
 				and m.id > :afterMemberId
+				and fk(tm.member) > :afterMemberId
 			order by m.id
 			limit :size
 			""")

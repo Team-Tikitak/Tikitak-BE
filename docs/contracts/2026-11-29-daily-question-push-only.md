@@ -74,6 +74,23 @@
 ## 커밋 구성
 1. 코드와 테스트(청크 읽기, 저장 없는 발송, Properties)
 2. 측정 결과 문서와 결정 기록, 계약 상태 갱신
+3. 키셋 쿼리 수정과 재측정 (2026-11-30 추가, 사람 승인)
+   - 이유: 커밋 2 측정의 10만 EXPLAIN에서 `m.id > :afterMemberId`가 `team_member` 인덱스 조건으로 들어가지 않아, 페이지 위치에 비례해 읽는 행이 늘어남(afterMemberId 50000 페이지 53,388행, 16.5ms. `raw/20261129-explain-keyset-100k.txt`). 100만 추정이 선형 88.8초에서 약 240초로 바뀜(결과 문서 6절)
+   - 작업: `findDistinctMemberIdsWithActiveMembership`이 `idx_team_member_member_status_team (member_id, status, team_id)`의 `member_id` 범위 스캔을 쓰게 함(예: `tm.member.id > :afterMemberId` 조건 추가, 또는 member 기준 EXISTS 형태). 결과 집합과 순서는 같아야 함(기존 통합 테스트 그대로 통과)
+   - 완료 조건
+     - [x] 10만 DB에서 afterMemberId 0 / 50000 / 마지막 근처 3개 페이지의 EXPLAIN (ANALYZE, BUFFERS)를 원시 파일로 남김. 읽는 행이 페이지 위치와 관계없이 청크 크기 수준임 — `raw/20261130-171823-explain-keyset-compare-100k.txt`(17:18:23, 측정 잠금 안, 10만 측정 전). 0 / 50000 / 99000 페이지에서 `team_member` 읽은 행 1,046 / 1,049 / 1,308행, 3.996 / 4.280 / 3.308ms(수정 전 쿼리는 같은 DB에서 1,046 / 53,388 / 104,894행). 일반 계획(force_generic_plan)도 1,046 / 1,049 / 1,053행. 결과 문서 10-3
+     - [x] 1만·10만 재측정(`--delay-ms 0`). 결과 문서에 "수정 후" 절을 추가해 커밋 2 회차와 비교하고, 100만 추정을 다시 계산함 — 결과 문서 10절
+       - 10만 `20261130-171855`: 100,243명, 8,257ms, 초당 12,140.4명(베이스라인 대비 155.9배, 커밋 2 회차 8,904ms 대비 1.078배). 키셋 pgss 101회 합계 1,693.6 → 575.0ms(평균 16.769 → 5.693ms, 최대 35.6 → 17.0ms)
+       - 1만 A `20261130-171340` 3,169ms(초당 3,163.1명), 추가 회차 B `20261130-171523` 2,298ms(4,362.1명). 바뀌지 않은 토큰 조회도 2.3~3.5배 느려 1만은 환경 변동에 묻힘(결과 문서 10-6)
+       - 100만 추정: 선형 약 82.4초(수정 전 88.8초~약 240초). 키셋 위치 비례 보정이 빠짐(결과 문서 10-8, 추정)
+       - 세 회차 모두 `CONTAMINATION: POSSIBLE`. 측정 앱 PID를 빼는 근사 보정 뒤 평균 2.01 / 2.10 / 1.39로 기준 2.5 아래(결과 문서 10-7). 측정 뒤 `DAILY_QUESTION_OPENED` 0건
+     - [x] 결과 집합과 순서가 같음 — 기존 통합 테스트 그대로 통과. 1만·10만 DB에서 전체 결과 차집합 0, 3페이지 id 목록 md5 동일(위 EXPLAIN 원시 파일과 `raw/20261130-165326-explain-keyset-compare-10k.txt`)
+     - [x] `./gradlew test integrationTest spotlessCheck --rerun-tasks` 통과 — 2026-11-30 17:07:23~17:12:36, test 527건, integrationTest 159건(회귀 테스트 1건 추가), 실패·에러·건너뜀 0. 결과 파일 생성 시각 17:10:15·17:12:28로 실행 구간 안
+     - 범위: `TeamMemberRepository.java`, 필요하면 `TeamMemberRepositoryIntegrationTest.java`, 결과 문서, 이 계약. 마이그레이션 없음 — 이 네 파일만 바꿈. 마이그레이션 없음
+   - 구현 중 결정 (커밋 3)
+     - **`tm.member.id` 대신 `fk(tm.member)`**: 작업 예시의 `tm.member.id > :afterMemberId`는 Hibernate가 `join tm.member m`을 재사용해 `m1_0.id > ?`로 바꿔 효과가 없었다(무효 회차 `20261130-170012`의 pgss SQL). `team_member.member_id`를 직접 가리키는 HQL `fk()`로 썼다. EXISTS 형태(b)는 1만 EXPLAIN에서 같은 문제(`team_member`를 처음부터 읽음)가 남아 고르지 않았다(결과 문서 10-2)
+     - **회귀 테스트 추가**: 결과가 같은 두 SQL을 결과로는 구분할 수 없어서, `TeamMemberRepositoryIntegrationTest`에 Hibernate `StatementInspector`로 생성 SQL에 `tm*.member_id > ?`가 있는지 보는 테스트를 더했다. `tm.member.id` 버전에서 실패하는 것을 확인했다. 이 클래스에 `@TestPropertySource`가 붙어 Spring 테스트 컨텍스트가 하나 더 만들어진다
+     - **1만 추가 회차(B)**: 지정 회차(A)에서 바뀌지 않은 토큰 조회까지 느려서 환경 변동을 보려고 한 번 더 쟀다
 
 ## 측정 환경 (2026-11-29 확인)
 - 이 폴더에는 `loadtest/.env`가 없고(.gitignore 대상), Docker가 꺼져 있습니다.
@@ -97,7 +114,9 @@
 - **`send.duration`을 청크마다 기록**: 베이스라인에서는 발송 루프 전체를 1회 기록했다. 이번에는 청크마다 기록하므로 `notification_batch_send_duration_seconds_count`와 `..._recipient_query_duration_seconds_count`는 실행당 1이 아니라 청크 수를 뜻한다. 조회 타이머는 대상 수가 청크 크기의 배수일 때 마지막 빈 페이지 조회 1회가 더해지고, 발송 타이머는 토큰 조회가 성공한 청크만 센다(배치 서비스 코드 기준). `_sum`은 여전히 전체 합계라 `run-batch-measure.sh` 요약은 그대로 읽힌다. `loadtest/README.md` 11-4의 "`elapsedMs`(받는 사람 조회 + 발송 루프)" 설명과는 count 쿼리만큼 다르다(README는 이 계약에서 수정하지 않음).
 
 ## 남은 리스크
-- **(확인됨, 새 리스크로 바뀜)** 키셋 쿼리 실행 계획: 10만 DB EXPLAIN(`raw/20261129-explain-keyset-100k.txt`)과 pgss(101회 평균 16.769ms, 최대 35.6ms)로 확인했습니다. `distinct`는 Merge Join 결과를 `Unique`로 걸러 따로 정렬하지 않고 `limit`에서 끊습니다. 다만 `m.id > :afterMemberId`가 `team_member` 쪽 인덱스 조건에 붙지 않아, 중간 페이지(afterMemberId 50000)는 1,049행을 만들려고 `team_member` 인덱스를 처음부터 53,388행 읽었습니다(16.5ms, 첫 페이지 4.0ms). 페이지 비용이 위치에 비례해 늘어, 100만에서는 키셋 쿼리만 약 168초로 추정합니다(결과 문서 5·6절, 추정). 개선(`team_member` 쪽 범위 조건 추가 등)은 이 계약 범위 밖이라 후속 이슈 후보입니다.
+- **(확인됨, 새 리스크로 바뀜)** 키셋 쿼리 실행 계획: 10만 DB EXPLAIN(`raw/20261129-explain-keyset-100k.txt`)과 pgss(101회 평균 16.769ms, 최대 35.6ms)로 확인했습니다. `distinct`는 Merge Join 결과를 `Unique`로 걸러 따로 정렬하지 않고 `limit`에서 끊습니다. 다만 `m.id > :afterMemberId`가 `team_member` 쪽 인덱스 조건에 붙지 않아, 중간 페이지(afterMemberId 50000)는 1,049행을 만들려고 `team_member` 인덱스를 처음부터 53,388행 읽었습니다(16.5ms, 첫 페이지 4.0ms). 페이지 비용이 위치에 비례해 늘어, 100만에서는 키셋 쿼리만 약 168초로 추정합니다(결과 문서 5·6절, 추정). 이 개선은 같은 계약의 커밋 3으로 추가했습니다(아래).
+  - **(2026-11-30 커밋 3에서 해소)** `fk(tm.member) > :afterMemberId`를 더해 `team_member` Index Cond가 `member_id > N AND status`가 됐습니다. 10만 EXPLAIN에서 읽는 행이 페이지 위치와 관계없이 1,046~1,308행이고(`raw/20261130-171823-explain-keyset-compare-100k.txt`), 측정 pgss는 101회 평균 5.693ms, 최대 17.0ms입니다(`raw/20261130-171855-batch-push-only-keyset-100k-0ms-pgss.csv`). 100만 추정은 선형 약 82.4초입니다(결과 문서 10-8, 추정).
+  - **남은 것**: 같은 범위를 두 테이블에 걸어 planner의 행 수 추정이 낮게 나옵니다(99000 페이지 추정 17행, 실제 1,308행). 이번 페이지·측정에서는 계획에 문제가 없었고, 100만에서 계획이 바뀌는지는 미확인입니다. 청크 조회 시간의 대부분(10만 약 5.07초)은 DB 밖이고 원인은 미확인입니다(결과 문서 10-6, 추정).
 - 청크를 읽은 뒤 발송하기 전에 탈퇴한 회원에게 한 번 더 발송될 수 있습니다(틈은 청크 하나를 처리하는 시간).
 - FE가 이 푸시를 받았을 때 `notificationId`로 읽음 API를 부르는지 미확인입니다.
 
