@@ -23,6 +23,7 @@ import kusitms.spin.tikitak.service.notification.push.PushMessage;
 import kusitms.spin.tikitak.service.notification.push.PushResult;
 import kusitms.spin.tikitak.service.notification.push.PushSender;
 import kusitms.spin.tikitak.support.UnitTest;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -34,9 +35,19 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.LongStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -70,6 +81,14 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 	private NotificationService notificationService;
 
 	private final SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+
+	/** 병렬 테스트가 만든 실제 스레드 풀. 테스트가 실패해도 스레드가 남지 않게 끝에서 닫는다. */
+	private final List<ExecutorService> pools = new ArrayList<>();
+
+	@AfterEach
+	void shutdownPools() {
+		pools.forEach(ExecutorService::shutdownNow);
+	}
 
 	@Test
 	@DisplayName("청크 안 회원들의 토큰을 회원 순서대로 한 묶음에 모아 공통 문구의 DAILY_QUESTION_OPENED 푸시를 한 번 보낸다")
@@ -216,6 +235,7 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 		verify(notificationService, times(3)).sendPushOnly(anyList(), any());
 		assertThat(sendCount("success")).isEqualTo(5.0);
 		assertThat(pushCalls()).isEqualTo(3.0);
+		assertThat(timer("notification.batch.member.page.duration").count()).isEqualTo(3L);
 		assertThat(timer("notification.batch.recipient.query.duration").count()).isEqualTo(3L);
 		assertThat(timer("notification.batch.send.duration").count()).isEqualTo(3L);
 		assertThat(timer("notification.batch.duration").count()).isEqualTo(1L);
@@ -238,7 +258,9 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 		verify(notificationService, never()).sendPushOnly(anyList(), any());
 		assertThat(sendCount("success")).isEqualTo(2.0);
 		assertThat(pushCalls()).isEqualTo(0.0);
-		assertThat(timer("notification.batch.recipient.query.duration").count()).isEqualTo(2L);
+		// recipient.query는 토큰 조회만 잰다(#240). 빈 페이지 조회는 member.page에만 들어간다.
+		assertThat(timer("notification.batch.member.page.duration").count()).isEqualTo(2L);
+		assertThat(timer("notification.batch.recipient.query.duration").count()).isEqualTo(1L);
 		assertThat(timer("notification.batch.send.duration").count()).isEqualTo(1L);
 	}
 
@@ -278,6 +300,7 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 				MemberStatus.ACTIVE, TeamMemberStatus.ACTIVE, TeamStatus.ACTIVE, 2L, 2);
 		assertThat(sendCount("success")).isEqualTo(1.0);
 		assertThat(sendCount("failure")).isEqualTo(2.0);
+		assertThat(timer("notification.batch.member.page.duration").count()).isEqualTo(2L);
 		assertThat(timer("notification.batch.recipient.query.duration").count()).isEqualTo(2L);
 		assertThat(timer("notification.batch.send.duration").count()).isEqualTo(1L);
 		assertThat(timer("notification.batch.duration").count()).isEqualTo(1L);
@@ -302,6 +325,213 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 				eq(List.of(new PushTarget(1L, 11L, "t-11"), new PushTarget(2L, 21L, "t-21"))), any());
 		verify(notificationService, times(1)).sendPushOnly(anyList(), any());
 		verify(deviceTokenRepository, times(1)).findTokenRowsByMemberIds(anyList());
+		assertThat(meterRegistry.find("notification.batch.duration").timer()).isNull();
+	}
+
+	@Test
+	@DisplayName("병렬(병렬도 3, 실제 스레드 4개): 청크를 모두 처리하고 반환하며, success와 failure의 합은 회원 수와 같다")
+	void processesAllChunksInParallelAndCountsEveryMember() {
+		givenPushAvailable();
+		givenCount(7L);
+		givenPage(0L, 2, List.of(1L, 2L));
+		givenPage(2L, 2, List.of(3L, 4L));
+		givenPage(4L, 2, List.of(5L, 6L));
+		givenPage(6L, 2, List.of(7L));
+		givenTokens(List.of(1L, 2L), row(11L, 1L, "t-11"), row(21L, 2L, "t-21"));
+		given(deviceTokenRepository.findTokenRowsByMemberIds(List.of(3L, 4L)))
+				.willThrow(new RuntimeException("token query failed"));
+		givenTokens(List.of(5L, 6L), row(51L, 5L, "t-51"));
+		givenTokens(List.of(7L), row(71L, 7L, "t-71"));
+		List<PushTarget> failingBundle = List.of(new PushTarget(7L, 71L, "t-71"));
+		willAnswer(invocation -> {
+			if (failingBundle.equals(invocation.getArgument(0))) {
+				throw new RuntimeException("boom");
+			}
+			return null;
+		}).given(notificationService).sendPushOnly(any(), any());
+
+		batchService(2, 3, pool(4)).sendDailyQuestionOpenedNotifications();
+
+		verify(notificationService).sendPushOnly(
+				eq(List.of(new PushTarget(1L, 11L, "t-11"), new PushTarget(2L, 21L, "t-21"))), any());
+		verify(notificationService).sendPushOnly(eq(List.of(new PushTarget(5L, 51L, "t-51"))), any());
+		verify(notificationService).sendPushOnly(eq(failingBundle), any());
+		verify(notificationService, times(3)).sendPushOnly(anyList(), any());
+		// 성공: 1, 2(묶음), 5(묶음), 6(토큰 없음). 실패: 3, 4(토큰 조회), 7(묶음 예외)
+		assertThat(sendCount("success")).isEqualTo(4.0);
+		assertThat(sendCount("failure")).isEqualTo(3.0);
+		assertThat(sendCount("success") + sendCount("failure")).isEqualTo(7.0);
+		assertThat(pushCalls()).isEqualTo(3.0);
+		assertThat(timer("notification.batch.member.page.duration").count()).isEqualTo(4L);
+		assertThat(timer("notification.batch.recipient.query.duration").count()).isEqualTo(4L);
+		assertThat(timer("notification.batch.send.duration").count()).isEqualTo(3L);
+		assertThat(timer("notification.batch.duration").count()).isEqualTo(1L);
+	}
+
+	@Test
+	@DisplayName("병렬: 스레드가 병렬도보다 많아도 동시에 발송 중인 청크 수는 병렬도를 넘지 않는다")
+	void neverRunsMoreChunksThanParallelism() {
+		int parallelism = 2;
+		givenPushAvailable();
+		givenCount(6L);
+		for (long memberId = 1L; memberId <= 6L; memberId++) {
+			givenPage(memberId - 1, 1, List.of(memberId));
+			givenTokens(List.of(memberId), row(memberId * 10, memberId, "t-" + memberId));
+		}
+		givenPage(6L, 1, List.of());
+		AtomicInteger inFlight = new AtomicInteger();
+		AtomicInteger maxInFlight = new AtomicInteger();
+		CountDownLatch firstWaveStarted = new CountDownLatch(parallelism);
+		CountDownLatch releaseSends = new CountDownLatch(1);
+		// 발송을 모두 막아 두면 병렬도만큼 시작한 뒤 배치 스레드는 세마포어에서 멈춰야 한다.
+		willAnswer(invocation -> {
+			maxInFlight.accumulateAndGet(inFlight.incrementAndGet(), Math::max);
+			try {
+				firstWaveStarted.countDown();
+				if (!releaseSends.await(5, TimeUnit.SECONDS)) {
+					throw new AssertionError("sends were not released");
+				}
+				return null;
+			} finally {
+				inFlight.decrementAndGet();
+			}
+		}).given(notificationService).sendPushOnly(any(), any());
+		FutureTask<Void> batch = new FutureTask<>(
+				batchService(1, parallelism, pool(4))::sendDailyQuestionOpenedNotifications, null);
+		Thread batchThread = start(batch);
+
+		awaitLatch(firstWaveStarted);
+		awaitParkedOrTerminated(batchThread);
+		// 세마포어가 없으면 배치 스레드는 모든 페이지를 읽고 완료 대기에서야 멈추므로 4번째 페이지(afterMemberId 3)를 이미 읽었다.
+		verify(teamMemberRepository, never()).findDistinctMemberIdsWithActiveMembership(
+				any(), any(), any(), eq(3L), anyInt());
+		assertThat(maxInFlight.get()).isEqualTo(parallelism);
+		releaseSends.countDown();
+
+		assertThatCode(() -> batch.get(5, TimeUnit.SECONDS)).doesNotThrowAnyException();
+		assertThat(maxInFlight.get()).isEqualTo(parallelism);
+		verify(notificationService, times(6)).sendPushOnly(anyList(), any());
+		assertThat(sendCount("success")).isEqualTo(6.0);
+		assertThat(sendCount("failure")).isEqualTo(0.0);
+	}
+
+	@Test
+	@DisplayName("병렬: 키셋 3번째 조회가 실패하면 이미 넘긴 청크의 발송이 모두 끝난 뒤 같은 예외 객체를 전파하고, 다음 페이지는 읽지 않는다")
+	void waitsForSubmittedChunksBeforePropagatingPageFailure() {
+		givenPushAvailable();
+		givenCount(3L);
+		givenPage(0L, 1, List.of(1L));
+		givenPage(1L, 1, List.of(2L));
+		givenTokens(List.of(1L), row(11L, 1L, "t-11"));
+		givenTokens(List.of(2L), row(21L, 2L, "t-21"));
+		RuntimeException pageFailure = new RuntimeException("page query failed");
+		CountDownLatch pageFailed = new CountDownLatch(1);
+		willAnswer(invocation -> {
+			pageFailed.countDown();
+			throw pageFailure;
+		}).given(teamMemberRepository).findDistinctMemberIdsWithActiveMembership(
+				MemberStatus.ACTIVE, TeamMemberStatus.ACTIVE, TeamStatus.ACTIVE, 2L, 1);
+		CountDownLatch sendsStarted = new CountDownLatch(2);
+		CountDownLatch releaseSends = new CountDownLatch(1);
+		AtomicInteger sendsFinished = new AtomicInteger();
+		willAnswer(invocation -> {
+			sendsStarted.countDown();
+			if (!releaseSends.await(5, TimeUnit.SECONDS)) {
+				throw new AssertionError("sends were not released");
+			}
+			sendsFinished.incrementAndGet();
+			return null;
+		}).given(notificationService).sendPushOnly(any(), any());
+		DailyQuestionOpenedNotificationBatchService batchService = batchService(1, 2, pool(2));
+		AtomicInteger sendsFinishedAtPropagation = new AtomicInteger(-1);
+
+		FutureTask<Void> batch = new FutureTask<>(() -> {
+			try {
+				batchService.sendDailyQuestionOpenedNotifications();
+			} catch (RuntimeException | Error e) {
+				sendsFinishedAtPropagation.set(sendsFinished.get());
+				throw e;
+			}
+		}, null);
+		Thread batchThread = start(batch);
+
+		awaitLatch(sendsStarted);
+		awaitLatch(pageFailed);
+		// 기다리지 않고 바로 전파하면 배치 스레드가 끝나(TERMINATED) 여기서 done이 된다.
+		awaitParkedOrTerminated(batchThread);
+		assertThat(batch.isDone()).isFalse();
+		releaseSends.countDown();
+
+		assertThatThrownBy(() -> batch.get(5, TimeUnit.SECONDS))
+				.isInstanceOf(ExecutionException.class)
+				.cause()
+				.isSameAs(pageFailure);
+		assertThat(sendsFinishedAtPropagation.get()).isEqualTo(2);
+		verify(teamMemberRepository, times(3)).findDistinctMemberIdsWithActiveMembership(
+				any(), any(), any(), anyLong(), anyInt());
+		verify(teamMemberRepository, never()).findDistinctMemberIdsWithActiveMembership(
+				any(), any(), any(), eq(3L), anyInt());
+		verify(notificationService, times(2)).sendPushOnly(anyList(), any());
+		assertThat(sendCount("success")).isEqualTo(2.0);
+		assertThat(meterRegistry.find("notification.batch.duration").timer()).isNull();
+	}
+
+	@Test
+	@DisplayName("병렬: 청크 작업에서 Error가 나면 다른 청크 작업이 끝난 뒤 같은 Error 객체를 전파한다")
+	void propagatesSameErrorAfterOtherChunksFinish() {
+		givenPushAvailable();
+		givenCount(2L);
+		givenPage(0L, 1, List.of(1L));
+		givenPage(1L, 1, List.of(2L));
+		givenPage(2L, 1, List.of());
+		givenTokens(List.of(1L), row(11L, 1L, "t-11"));
+		givenTokens(List.of(2L), row(21L, 2L, "t-21"));
+		Error chunkError = new Error("chunk task failed");
+		List<PushTarget> errorBundle = List.of(new PushTarget(1L, 11L, "t-11"));
+		CountDownLatch errorThrown = new CountDownLatch(1);
+		CountDownLatch otherStarted = new CountDownLatch(1);
+		CountDownLatch releaseOther = new CountDownLatch(1);
+		AtomicBoolean otherFinished = new AtomicBoolean();
+		willAnswer(invocation -> {
+			if (errorBundle.equals(invocation.getArgument(0))) {
+				errorThrown.countDown();
+				throw chunkError;
+			}
+			otherStarted.countDown();
+			if (!releaseOther.await(5, TimeUnit.SECONDS)) {
+				throw new AssertionError("other chunk was not released");
+			}
+			otherFinished.set(true);
+			return null;
+		}).given(notificationService).sendPushOnly(any(), any());
+		DailyQuestionOpenedNotificationBatchService batchService = batchService(1, 2, pool(2));
+		AtomicBoolean otherFinishedAtPropagation = new AtomicBoolean();
+
+		FutureTask<Void> batch = new FutureTask<>(() -> {
+			try {
+				batchService.sendDailyQuestionOpenedNotifications();
+			} catch (RuntimeException | Error e) {
+				otherFinishedAtPropagation.set(otherFinished.get());
+				throw e;
+			}
+		}, null);
+		Thread batchThread = start(batch);
+
+		awaitLatch(errorThrown);
+		awaitLatch(otherStarted);
+		// 다른 청크의 발송이 막혀 있는 동안에는 배치가 끝날 수 없다(완료 대기에서 멈춰 있어야 한다).
+		awaitParkedOrTerminated(batchThread);
+		assertThat(batch.isDone()).isFalse();
+		releaseOther.countDown();
+
+		assertThatThrownBy(() -> batch.get(5, TimeUnit.SECONDS))
+				.isInstanceOf(ExecutionException.class)
+				.cause()
+				.isSameAs(chunkError);
+		assertThat(otherFinishedAtPropagation.get()).isTrue();
+		verify(notificationService, times(2)).sendPushOnly(anyList(), any());
+		assertThat(sendCount("success")).isEqualTo(1.0);
+		assertThat(sendCount("failure")).isEqualTo(0.0);
 		assertThat(meterRegistry.find("notification.batch.duration").timer()).isNull();
 	}
 
@@ -400,8 +630,9 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 				teamMemberRepository,
 				deviceTokenRepository,
 				realNotificationService,
-				new DailyQuestionOpenedNotificationProperties(null, 1000),
-				meterRegistry
+				new DailyQuestionOpenedNotificationProperties(null, 1000, 1),
+				meterRegistry,
+				Runnable::run
 		).sendDailyQuestionOpenedNotifications();
 
 		verify(notificationPersistService, never()).saveForActiveMember(any(), any(), anyBoolean());
@@ -426,14 +657,61 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 		assertThat(scheduled.zone()).isEqualTo(KstDateProvider.KST_ZONE_ID);
 	}
 
+	/** 동기 executor: 청크 작업을 배치 스레드에서 바로 돌려 이전과 같은 호출 순서를 단언할 수 있다. */
 	private DailyQuestionOpenedNotificationBatchService batchService(int chunkSize) {
+		return batchService(chunkSize, 1, Runnable::run);
+	}
+
+	private DailyQuestionOpenedNotificationBatchService batchService(int chunkSize, int parallelism, Executor executor) {
 		return new DailyQuestionOpenedNotificationBatchService(
 				teamMemberRepository,
 				deviceTokenRepository,
 				notificationService,
-				new DailyQuestionOpenedNotificationProperties(null, chunkSize),
-				meterRegistry
+				new DailyQuestionOpenedNotificationProperties(null, chunkSize, parallelism),
+				meterRegistry,
+				executor
 		);
+	}
+
+	private ExecutorService pool(int threads) {
+		ExecutorService pool = Executors.newFixedThreadPool(threads);
+		pools.add(pool);
+		return pool;
+	}
+
+	/** 배치를 테스트 전용 스레드에서 돌린다. 스레드 상태로 배치가 어디서 멈췄는지 본다. */
+	private static Thread start(FutureTask<Void> batch) {
+		Thread thread = new Thread(batch, "test-daily-question-batch");
+		thread.setDaemon(true);
+		thread.start();
+		return thread;
+	}
+
+	/**
+	 * 배치 스레드가 무기한 대기(세마포어 획득, 완료 대기)에 들어가거나 끝날 때까지 기다린다. 제한 시간을 넘으면 실패한다.
+	 * 시간이 지나기를 기다리는 것이 아니라 상태 변화를 기다린다.
+	 */
+	private static void awaitParkedOrTerminated(Thread thread) {
+		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+		while (true) {
+			Thread.State state = thread.getState();
+			if (state == Thread.State.WAITING || state == Thread.State.TERMINATED) {
+				return;
+			}
+			if (System.nanoTime() - deadline > 0) {
+				throw new AssertionError("batch thread did not park or terminate: " + state);
+			}
+			Thread.onSpinWait();
+		}
+	}
+
+	private static void awaitLatch(CountDownLatch latch) {
+		try {
+			assertThat(latch.await(5, TimeUnit.SECONDS)).isTrue();
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new AssertionError(e);
+		}
 	}
 
 	private void givenPushAvailable() {

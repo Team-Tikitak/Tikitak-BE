@@ -103,3 +103,4 @@ firebase:
 notification:
   daily-question-opened:
     cron: ${DAILY_QUESTION_OPENED_NOTIFICATION_CRON:}
+    parallelism: ${DAILY_QUESTION_OPENED_NOTIFICATION_PARALLELISM:}
