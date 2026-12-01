@@ -17,16 +17,26 @@
 #   bash loadtest/scripts/run-batch-measure.sh --delay-ms 50 --label 10k-50ms
 #   bash loadtest/scripts/run-batch-measure.sh --delay-ms 0 --failure-rate 0.01 --invalid-token-rate 0.005 --seed 7
 #   bash loadtest/scripts/run-batch-measure.sh --delay-ms 0 --parallelism 4 --label 100k-0ms-p4
+#   bash loadtest/scripts/run-batch-measure.sh --parallelism 2 --unavailable-rate 0.0001 --quota-exceeded-rate 0.00001 \
+#     --retry-after-seconds 5 --label 1m-retry-p2
 #
 # 가짜 발송기 설정(우선순위: 인자 > 셸 env > loadtest/.env > 기본값)
 #   --delay-ms N              / LOADTEST_PUSH_DELAY_MS            send() 호출(발송) 1회당 쉬는 ms. 토큰 수와 무관. 기본 0
 #   --failure-rate X          / LOADTEST_PUSH_FAILURE_RATE        토큰별 FAILED 비율 0~1. 기본 0
 #   --invalid-token-rate X    / LOADTEST_PUSH_INVALID_TOKEN_RATE  토큰별 INVALID_TOKEN 비율 0~1. 기본 0
 #   --seed N                  / LOADTEST_PUSH_SEED                토큰별 결과 해시 시드(정수). 기본 0
-# 배치 병렬도(#240. 우선순위: 인자 > 셸 env > loadtest/.env > 미설정)
+#   --quota-exceeded-rate X   / LOADTEST_PUSH_QUOTA_EXCEEDED_RATE 토큰별 한도 초과(429) RETRYABLE 비율 0~1. 시도마다 다시 뽑는다. 기본 0 (#241)
+#   --unavailable-rate X      / LOADTEST_PUSH_UNAVAILABLE_RATE    토큰별 서버 오류(5xx) RETRYABLE 비율 0~1. 시도마다 다시 뽑는다. 기본 0 (#241)
+#   --retry-after-seconds N   / LOADTEST_PUSH_RETRY_AFTER_SECONDS 한도 초과 결과의 Retry-After(초). 0이면 헤더 없음(앱은 60초 대기). 기본 0 (#241)
+# 배치 설정(우선순위: 인자 > 셸 env > loadtest/.env > 미설정. 미설정이면 넘기지 않아 앱 기본값)
 #   --parallelism N           / DAILY_QUESTION_OPENED_NOTIFICATION_PARALLELISM
-#                             동시에 처리하는 청크(회원 1,000명) 수. 1 이상 정수. 미설정이면 앱 기본값 1.
+#                             동시에 처리하는 청크(회원 1,000명) 수. 1 이상 정수. 미설정이면 앱 기본값 1(#240).
 #                             실제 적용 값은 -summary.txt의 parallelism_applied(배치 started 로그)로 확인한다
+#   --rate-per-second N       / DAILY_QUESTION_OPENED_NOTIFICATION_RATE_PER_SECOND
+#                             토큰 버킷 초당 토큰 수. 1 이상 정수. 미설정이면 앱 기본값 8000(#241)
+#   --ramp-up-seconds N       / DAILY_QUESTION_OPENED_NOTIFICATION_RAMP_UP_SECONDS
+#                             버킷 선형 램프업 초. 1 이상 정수. 미설정이면 앱 기본값 60(#241)
+#                             두 값의 실제 적용 값은 -summary.txt의 rate_per_second_applied·ramp_up_seconds_applied(started 로그)
 # 그 밖의 env
 #   --label TEXT / RUN_LABEL   파일 이름에 붙일 이름(예: 10k-0ms). 영문·숫자·-·_ 만
 #   TOKEN_SEED                 40_bulk_notification.sql의 -v seed(-1.0~1.0). 없으면 SQL 기본값(0.215)
@@ -41,9 +51,14 @@
 #   LOADTEST_DAILY_QUESTION_OPENED_RUN_ON_STARTUP=true
 #   DAILY_QUESTION_OPENED_NOTIFICATION_CRON=-   (스케줄 실행을 끈다. 측정 중 자정 cron이 겹치지 않게)
 #   LOADTEST_PUSH_* (위 값)
-#   DAILY_QUESTION_OPENED_NOTIFICATION_PARALLELISM (--parallelism·셸 env·.env 중 값이 있을 때만)
+#   DAILY_QUESTION_OPENED_NOTIFICATION_{PARALLELISM,RATE_PER_SECOND,RAMP_UP_SECONDS} (인자·셸 env·.env 중 값이 있을 때만)
 #
-# 종료 코드: 0 = 배치 종료 로그 확인, 1 = 실패(앱 기동 실패, 시간 초과 등), 2 = 사전 확인 실패.
+# 진행 기록(#241): 배치는 오늘(KST) notification_batch_run 행이 COMPLETED이거나 최근 RUNNING이면 발송 없이 건너뛴다.
+# 같은 날 반복 측정을 위해 0)의 working_dir 확인 뒤, 1) 전에 그 테이블의 DAILY_QUESTION_OPENED 행을 모두 지운다
+# (테이블이 아직 없으면 건너뛴다. 앱 기동 때 Flyway가 V27로 만든다). 앱 종료 뒤 그 행을 -batch-run.txt에 남긴다.
+#
+# 종료 코드: 0 = 배치 completed 로그 확인, 1 = 실패(앱 기동 실패, 시간 초과, 배치가 completed 없이 끝남 등), 2 = 사전 확인 실패.
+# Runner 종료 로그가 나와도 배치 completed 로그가 없으면(진행 기록으로 건너뜀, 대기 중 인터럽트로 FAILED 처리 등) 실패(batch-not-completed)다.
 # 어느 경우든 샘플러와 앱은 끄고 끝낸다.
 set -uo pipefail
 
@@ -68,6 +83,11 @@ ARG_FAILURE_RATE=""
 ARG_INVALID_TOKEN_RATE=""
 ARG_SEED=""
 ARG_PARALLELISM=""
+ARG_QUOTA_EXCEEDED_RATE=""
+ARG_UNAVAILABLE_RATE=""
+ARG_RETRY_AFTER_SECONDS=""
+ARG_RATE_PER_SECOND=""
+ARG_RAMP_UP_SECONDS=""
 RUN_LABEL="${RUN_LABEL:-}"
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -76,6 +96,11 @@ while [ $# -gt 0 ]; do
 		--invalid-token-rate) ARG_INVALID_TOKEN_RATE="${2:?--invalid-token-rate 값}"; shift 2 ;;
 		--seed) ARG_SEED="${2:?--seed 값}"; shift 2 ;;
 		--parallelism) ARG_PARALLELISM="${2:?--parallelism 값}"; shift 2 ;;
+		--quota-exceeded-rate) ARG_QUOTA_EXCEEDED_RATE="${2:?--quota-exceeded-rate 값}"; shift 2 ;;
+		--unavailable-rate) ARG_UNAVAILABLE_RATE="${2:?--unavailable-rate 값}"; shift 2 ;;
+		--retry-after-seconds) ARG_RETRY_AFTER_SECONDS="${2:?--retry-after-seconds 값}"; shift 2 ;;
+		--rate-per-second) ARG_RATE_PER_SECOND="${2:?--rate-per-second 값}"; shift 2 ;;
+		--ramp-up-seconds) ARG_RAMP_UP_SECONDS="${2:?--ramp-up-seconds 값}"; shift 2 ;;
 		--label) RUN_LABEL="${2:?--label 값}"; shift 2 ;;
 		-h | --help) usage; exit 0 ;;
 		*) echo "알 수 없는 인자: $1 (--help 참고)" >&2; exit 2 ;;
@@ -105,8 +130,13 @@ PUSH_DELAY_MS="$(pick "$ARG_DELAY_MS" LOADTEST_PUSH_DELAY_MS 0)"
 PUSH_FAILURE_RATE="$(pick "$ARG_FAILURE_RATE" LOADTEST_PUSH_FAILURE_RATE 0)"
 PUSH_INVALID_TOKEN_RATE="$(pick "$ARG_INVALID_TOKEN_RATE" LOADTEST_PUSH_INVALID_TOKEN_RATE 0)"
 PUSH_SEED="$(pick "$ARG_SEED" LOADTEST_PUSH_SEED 0)"
-# 빈 값이면 앱에 넘기지 않는다(앱 기본 1)
+PUSH_QUOTA_EXCEEDED_RATE="$(pick "$ARG_QUOTA_EXCEEDED_RATE" LOADTEST_PUSH_QUOTA_EXCEEDED_RATE 0)"
+PUSH_UNAVAILABLE_RATE="$(pick "$ARG_UNAVAILABLE_RATE" LOADTEST_PUSH_UNAVAILABLE_RATE 0)"
+PUSH_RETRY_AFTER_SECONDS="$(pick "$ARG_RETRY_AFTER_SECONDS" LOADTEST_PUSH_RETRY_AFTER_SECONDS 0)"
+# 빈 값이면 앱에 넘기지 않는다(앱 기본값: 병렬도 1, 초당 8000, 램프업 60초)
 PARALLELISM="$(pick "$ARG_PARALLELISM" DAILY_QUESTION_OPENED_NOTIFICATION_PARALLELISM "")"
+RATE_PER_SECOND="$(pick "$ARG_RATE_PER_SECOND" DAILY_QUESTION_OPENED_NOTIFICATION_RATE_PER_SECOND "")"
+RAMP_UP_SECONDS="$(pick "$ARG_RAMP_UP_SECONDS" DAILY_QUESTION_OPENED_NOTIFICATION_RAMP_UP_SECONDS "")"
 BATCH_TIMEOUT="${BATCH_TIMEOUT:-21600}"
 POLL_INTERVAL="${POLL_INTERVAL:-2}"
 JVM_INTERVAL="${JVM_INTERVAL:-5}"
@@ -119,7 +149,7 @@ if ! [[ "$PUSH_DELAY_MS" =~ ^[0-9]+$ ]]; then
 	echo "delay-ms는 0 이상의 정수여야 한다: $PUSH_DELAY_MS" >&2
 	exit 2
 fi
-for v in "$PUSH_FAILURE_RATE" "$PUSH_INVALID_TOKEN_RATE"; do
+for v in "$PUSH_FAILURE_RATE" "$PUSH_INVALID_TOKEN_RATE" "$PUSH_QUOTA_EXCEEDED_RATE" "$PUSH_UNAVAILABLE_RATE"; do
 	if ! [[ "$v" =~ ^(0|1|0?\.[0-9]+|1\.0*)$ ]]; then
 		echo "비율은 0~1 사이 소수여야 한다: $v" >&2
 		exit 2
@@ -129,15 +159,23 @@ if ! [[ "$PUSH_SEED" =~ ^-?[0-9]+$ ]]; then
 	echo "seed는 정수여야 한다: $PUSH_SEED" >&2
 	exit 2
 fi
-if [ -n "$PARALLELISM" ] && ! [[ "$PARALLELISM" =~ ^[1-9][0-9]*$ ]]; then
-	echo "parallelism은 1 이상의 정수여야 한다: $PARALLELISM" >&2
+if ! [[ "$PUSH_RETRY_AFTER_SECONDS" =~ ^[0-9]+$ ]]; then
+	echo "retry-after-seconds는 0 이상의 정수여야 한다: $PUSH_RETRY_AFTER_SECONDS" >&2
 	exit 2
 fi
+for pair in "parallelism:$PARALLELISM" "rate-per-second:$RATE_PER_SECOND" "ramp-up-seconds:$RAMP_UP_SECONDS"; do
+	v="${pair#*:}"
+	if [ -n "$v" ] && ! [[ "$v" =~ ^[1-9][0-9]*$ ]]; then
+		echo "${pair%%:*}은 1 이상의 정수여야 한다: $v" >&2
+		exit 2
+	fi
+done
 if [ -n "$RUN_LABEL" ] && ! [[ "$RUN_LABEL" =~ ^[A-Za-z0-9_-]+$ ]]; then
 	echo "label은 영문·숫자·-·_ 만 쓴다: $RUN_LABEL" >&2
 	exit 2
 fi
-# failure-rate + invalid-token-rate <= 1 은 앱이 기동할 때 검사한다(LoadTestProperties). 넘으면 기동 실패로 끝난다.
+# 네 비율(failure, invalid-token, quota-exceeded, unavailable)의 합 <= 1 은 앱이 기동할 때 검사한다(LoadTestProperties).
+# 넘으면 기동 실패로 끝난다.
 
 # ---------------------------------------------------------------------------
 # 0) 환경 확인
@@ -197,7 +235,8 @@ SUMMARY="$PREFIX-summary.txt"
 echo "== run $RUN_ID ($LABEL) =="
 echo "== project=$PROJECT management=$MANAGEMENT_URL jar=$JAR =="
 echo "== push: delayMs=$PUSH_DELAY_MS failureRate=$PUSH_FAILURE_RATE invalidTokenRate=$PUSH_INVALID_TOKEN_RATE seed=$PUSH_SEED =="
-echo "== batch: parallelism=${PARALLELISM:-(미설정, 앱 기본 1)} =="
+echo "== push(retry): quotaExceededRate=$PUSH_QUOTA_EXCEEDED_RATE unavailableRate=$PUSH_UNAVAILABLE_RATE retryAfterSeconds=$PUSH_RETRY_AFTER_SECONDS =="
+echo "== batch: parallelism=${PARALLELISM:-(미설정, 앱 기본 1)} ratePerSecond=${RATE_PER_SECOND:-(미설정, 앱 기본 8000)} rampUpSeconds=${RAMP_UP_SECONDS:-(미설정, 앱 기본 60)} =="
 
 # 다른 작업 폴더 환경이 떠 있는지 기록한다(README 10-2: 측정은 번갈아 한다). 막지는 않는다.
 docker ps --format '{{.Names}}\t{{.Status}}' 2>/dev/null | tr -d '\r' > "$PREFIX-docker-ps.txt"
@@ -241,6 +280,32 @@ cleanup() {
 }
 trap 'cleanup' EXIT
 trap 'echo "중단됨" >&2; exit 130' INT TERM
+
+# ---------------------------------------------------------------------------
+# 0-1) 진행 기록 초기화 (#241). 0)의 working_dir 확인을 통과한 뒤에만 온다
+# ---------------------------------------------------------------------------
+BATCH_RUN_TYPE="DAILY_QUESTION_OPENED"
+psql_run() {
+	"${COMPOSE[@]}" exec -T postgres psql -U tikitak -d tikitak -v ON_ERROR_STOP=1 "$@"
+}
+BATCH_RUN_TABLE="$(psql_run -Atc "SELECT to_regclass('public.notification_batch_run') IS NOT NULL" 2>/dev/null | tr -d '\r')"
+case "$BATCH_RUN_TABLE" in
+	t)
+		if ! BATCH_RUN_DELETED="$(psql_run -Atc "DELETE FROM notification_batch_run WHERE type = '$BATCH_RUN_TYPE'" 2>&1 | tr -d '\r')"; then
+			echo "notification_batch_run 행 삭제 실패: $BATCH_RUN_DELETED" >&2
+			exit 1
+		fi
+		echo "== 0-1) notification_batch_run $BATCH_RUN_TYPE 행 삭제: $BATCH_RUN_DELETED =="
+		;;
+	f)
+		BATCH_RUN_DELETED="(테이블 없음. 앱 기동 때 Flyway가 만든다)"
+		echo "== 0-1) notification_batch_run 테이블이 아직 없다(삭제 건너뜀) =="
+		;;
+	*)
+		echo "notification_batch_run 테이블 확인 실패(결과: '$BATCH_RUN_TABLE')" >&2
+		exit 1
+		;;
+esac
 
 # ---------------------------------------------------------------------------
 # 1) 토큰·알림 초기화
@@ -307,8 +372,17 @@ export LOADTEST_PUSH_DELAY_MS="$PUSH_DELAY_MS"
 export LOADTEST_PUSH_FAILURE_RATE="$PUSH_FAILURE_RATE"
 export LOADTEST_PUSH_INVALID_TOKEN_RATE="$PUSH_INVALID_TOKEN_RATE"
 export LOADTEST_PUSH_SEED="$PUSH_SEED"
+export LOADTEST_PUSH_QUOTA_EXCEEDED_RATE="$PUSH_QUOTA_EXCEEDED_RATE"
+export LOADTEST_PUSH_UNAVAILABLE_RATE="$PUSH_UNAVAILABLE_RATE"
+export LOADTEST_PUSH_RETRY_AFTER_SECONDS="$PUSH_RETRY_AFTER_SECONDS"
 if [ -n "$PARALLELISM" ]; then
 	export DAILY_QUESTION_OPENED_NOTIFICATION_PARALLELISM="$PARALLELISM"
+fi
+if [ -n "$RATE_PER_SECOND" ]; then
+	export DAILY_QUESTION_OPENED_NOTIFICATION_RATE_PER_SECOND="$RATE_PER_SECOND"
+fi
+if [ -n "$RAMP_UP_SECONDS" ]; then
+	export DAILY_QUESTION_OPENED_NOTIFICATION_RAMP_UP_SECONDS="$RAMP_UP_SECONDS"
 fi
 APP_LOG="$PREFIX-app.log"
 APP_LAUNCHED_AT="$(date '+%Y-%m-%dT%H:%M:%S%z')"
@@ -354,6 +428,12 @@ while true; do
 	sleep "$POLL_INTERVAL"
 done
 WAIT_SECONDS=$((SECONDS - app_start))
+# Runner 종료 로그는 배치가 진행 기록으로 건너뛰었거나(skipped) 대기 중 인터럽트로 FAILED 처리돼도(warn, completed 없음) 나온다(#241).
+if [ "$RESULT" = "ok" ] && ! grep -q -F "Daily question opened notification batch completed." "$APP_LOG"; then
+	echo "Runner는 끝났지만 배치 completed 로그가 없다(진행 기록으로 건너뜀, 인터럽트로 FAILED 처리 등). $APP_LOG 를 본다:" >&2
+	grep -E "notification batch (skipped|finished with chunks interrupted)|batch run row was not updated" "$APP_LOG" | sed 's/^/  /' >&2
+	RESULT="batch-not-completed"
+fi
 echo "   ${WAIT_SECONDS}초 ($RESULT)"
 
 # ---------------------------------------------------------------------------
@@ -384,6 +464,12 @@ stop_app
 if curl -s --max-time 2 -o /dev/null "$MANAGEMENT_URL/actuator/health"; then
 	echo "경고: 앱 종료 뒤에도 $MANAGEMENT_URL 이 응답한다. 프로세스를 직접 확인한다." >&2
 fi
+# 진행 기록 행(#241). 정상이면 status=COMPLETED, resume_count=0, last_completed_member_id = 마지막 받는 사람 id
+psql_run -c "SELECT id, type, run_date, status, last_completed_member_id, resume_count, started_at, heartbeat_at, completed_at
+	FROM notification_batch_run WHERE type = '$BATCH_RUN_TYPE' ORDER BY id" > "$PREFIX-batch-run.txt" 2>&1 \
+	|| echo "notification_batch_run 조회 실패. $PREFIX-batch-run.txt 를 본다." >&2
+BATCH_RUN_ROW="$(psql_run -AtF '|' -c "SELECT status, last_completed_member_id, resume_count, run_date
+	FROM notification_batch_run WHERE type = '$BATCH_RUN_TYPE' ORDER BY id" 2>/dev/null | tr -d '\r' | tr '\n' ' ')"
 
 # ---------------------------------------------------------------------------
 # 요약
@@ -404,6 +490,12 @@ SUCCESS_COUNT="$(log_field successCount "$completed_line")"
 FAILURE_COUNT="$(log_field failureCount "$completed_line")"
 ELAPSED_MS="$(log_field elapsedMs "$completed_line")"
 PARALLELISM_APPLIED="$(log_field parallelism "$started_line")"
+RATE_PER_SECOND_APPLIED="$(log_field ratePerSecond "$started_line")"
+RAMP_UP_SECONDS_APPLIED="$(log_field rampUpSeconds "$started_line")"
+RESUME_COUNT_APPLIED="$(log_field resumeCount "$started_line")"
+# 같은 JVM의 재개 스케줄러·다른 실행과의 선점 경합 흔적(#241). 측정 회차에서는 0이어야 한다
+CLAIM_CONFLICT_LINES="$(grep -c -E "another run claimed it first|batch run row was not updated|claimed by another run|notification batch skipped|finished with chunks interrupted" "$APP_LOG" 2>/dev/null)"
+RETRY_EXHAUSTED_LOG_LINES="$(grep -c -F "Retries exhausted for daily question opened notification tokens" "$APP_LOG" 2>/dev/null)"
 PER_SEC=""
 if [ -n "$RECIPIENT_COUNT" ] && [ -n "$ELAPSED_MS" ] && [ "$ELAPSED_MS" -gt 0 ]; then
 	PER_SEC="$(awk -v n="$RECIPIENT_COUNT" -v ms="$ELAPSED_MS" 'BEGIN { printf "%.1f", n * 1000 / ms }')"
@@ -429,7 +521,13 @@ RECIPIENT_ROWS="$(sed -n '/== 배치가 받는 사람 수/,/^(/p' "$PREFIX-seed.
 	echo "push_failure_rate=$PUSH_FAILURE_RATE"
 	echo "push_invalid_token_rate=$PUSH_INVALID_TOKEN_RATE"
 	echo "push_seed=$PUSH_SEED"
+	echo "push_quota_exceeded_rate=$PUSH_QUOTA_EXCEEDED_RATE"
+	echo "push_unavailable_rate=$PUSH_UNAVAILABLE_RATE"
+	echo "push_retry_after_seconds=$PUSH_RETRY_AFTER_SECONDS"
 	echo "parallelism_requested=${PARALLELISM:-(미설정, 앱 기본 1)}"
+	echo "rate_per_second_requested=${RATE_PER_SECOND:-(미설정, 앱 기본 8000)}"
+	echo "ramp_up_seconds_requested=${RAMP_UP_SECONDS:-(미설정, 앱 기본 60)}"
+	echo "batch_run_rows_deleted_before=$BATCH_RUN_DELETED"
 	echo "token_seed=${TOKEN_SEED:-(40번 SQL 기본값)}"
 	echo "spring_profiles_active=$SPRING_PROFILES_ACTIVE"
 	echo "hikari_maximum_pool_size=${SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE:-(기본)}"
@@ -448,6 +546,12 @@ RECIPIENT_ROWS="$(sed -n '/== 배치가 받는 사람 수/,/^(/p' "$PREFIX-seed.
 	echo "failureCount=$FAILURE_COUNT"
 	echo "elapsedMs=$ELAPSED_MS"
 	echo "parallelism_applied=${PARALLELISM_APPLIED:-(started 로그에 없음)}"
+	echo "rate_per_second_applied=${RATE_PER_SECOND_APPLIED:-(started 로그에 없음)}"
+	echo "ramp_up_seconds_applied=${RAMP_UP_SECONDS_APPLIED:-(started 로그에 없음)}"
+	echo "resume_count_applied=${RESUME_COUNT_APPLIED:-(started 로그에 없음)}"
+	echo "claim_conflict_log_lines=${CLAIM_CONFLICT_LINES:-0}"
+	echo "retry_exhausted_log_lines=${RETRY_EXHAUSTED_LOG_LINES:-0}"
+	echo "batch_run_after(status|last_completed_member_id|resume_count|run_date)=$BATCH_RUN_ROW"
 	echo "recipients_per_sec=$PER_SEC"
 	echo "wait_seconds_from_launch=$WAIT_SECONDS"
 	echo "started_log=$started_line"
@@ -463,10 +567,19 @@ RECIPIENT_ROWS="$(sed -n '/== 배치가 받는 사람 수/,/^(/p' "$PREFIX-seed.
 	echo "send_duration_seconds_sum=$(prom_value '^notification_batch_send_duration_seconds_sum')"
 	echo "batch_sends_success=$(prom_value '^notification_batch_sends_total.*result="success"')"
 	echo "batch_sends_failure=$(prom_value '^notification_batch_sends_total.*result="failure"')"
+	echo "# send = 청크 하나의 발송 루프. #241부터 버킷 대기(rate_wait)와 재시도 대기(429 정지·5xx 백오프)가 들어간다(#240까지와 비교 불가)."
+	echo "# batch_push_calls = 묶음 첫 호출만(재시도 호출은 세지 않음). push_retry_* = 재시도로 다시 보낸 토큰 수(reason은 직전 결과에 429가 있었으면 quota)."
 	echo "batch_push_calls=$(prom_value '^notification_batch_push_calls_total')"
+	echo "push_retry_quota=$(prom_value '^notification_batch_push_retry_total.*reason="quota"')"
+	echo "push_retry_server=$(prom_value '^notification_batch_push_retry_total.*reason="server"')"
+	echo "push_retry_exhausted=$(prom_value '^notification_batch_push_retry_exhausted_total')"
+	echo "rate_wait_duration_seconds_sum=$(prom_value '^notification_batch_rate_wait_duration_seconds_sum')"
+	echo "rate_wait_duration_seconds_count=$(prom_value '^notification_batch_rate_wait_duration_seconds_count')"
+	echo "rate_wait_duration_seconds_max=$(prom_value '^notification_batch_rate_wait_duration_seconds_max')"
 	echo "push_results_success=$(prom_value '^loadtest_push_results_total.*status="SUCCESS"')"
 	echo "push_results_failed=$(prom_value '^loadtest_push_results_total.*status="FAILED"')"
 	echo "push_results_invalid_token=$(prom_value '^loadtest_push_results_total.*status="INVALID_TOKEN"')"
+	echo "push_results_retryable=$(prom_value '^loadtest_push_results_total.*status="RETRYABLE"')"
 	echo
 	echo "[샘플러]"
 	echo "hikari: $HIKARI_MAX"
