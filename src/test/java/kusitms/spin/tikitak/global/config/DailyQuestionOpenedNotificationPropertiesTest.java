@@ -23,6 +23,7 @@ import org.springframework.scheduling.config.ScheduledTaskHolder;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.io.IOException;
+import java.time.Duration;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -172,6 +173,105 @@ class DailyQuestionOpenedNotificationPropertiesTest extends UnitTest {
 	}
 
 	@Test
+	@DisplayName("속도·재시도 5개 키가 없으면 바인딩된 빈은 기본값(8000/s, 60초, 3회, 1000ms, 60초)을 갖는다")
+	void bindsDefaultRateAndRetryValuesWhenKeysAreAbsent() {
+		propertiesRunner.run(context -> {
+			assertThat(context).hasNotFailed();
+
+			assertRateAndRetry(context.getBean(DailyQuestionOpenedNotificationProperties.class),
+					8000, 60, 3, 1000, 60);
+		});
+	}
+
+	@Test
+	@DisplayName("속도·재시도 5개 값이 비어 있거나 0·음수면 바인딩된 빈은 기본값을 갖는다")
+	void bindsDefaultRateAndRetryValuesWhenEmptyOrLessThanOne() {
+		for (String value : List.of("", "0", "-2")) {
+			propertiesRunner
+					.withPropertyValues(
+							"notification.daily-question-opened.rate-per-second=" + value,
+							"notification.daily-question-opened.ramp-up-seconds=" + value,
+							"notification.daily-question-opened.max-retries=" + value,
+							"notification.daily-question-opened.retry-initial-backoff-ms=" + value,
+							"notification.daily-question-opened.quota-default-wait-seconds=" + value)
+					.run(context -> {
+						assertThat(context).hasNotFailed();
+
+						assertRateAndRetry(context.getBean(DailyQuestionOpenedNotificationProperties.class),
+								8000, 60, 3, 1000, 60);
+					});
+		}
+	}
+
+	@Test
+	@DisplayName("속도·재시도 5개 값이 있으면 바인딩된 빈이 그 값을 갖고, 대기 시간은 Duration으로 바뀐다")
+	void bindsGivenRateAndRetryValues() {
+		propertiesRunner
+				.withPropertyValues(
+						"notification.daily-question-opened.rate-per-second=500",
+						"notification.daily-question-opened.ramp-up-seconds=1",
+						"notification.daily-question-opened.max-retries=5",
+						"notification.daily-question-opened.retry-initial-backoff-ms=250",
+						"notification.daily-question-opened.quota-default-wait-seconds=7")
+				.run(context -> {
+					assertThat(context).hasNotFailed();
+
+					DailyQuestionOpenedNotificationProperties properties =
+							context.getBean(DailyQuestionOpenedNotificationProperties.class);
+					assertRateAndRetry(properties, 500, 1, 5, 250, 7);
+					assertThat(properties.retryInitialBackoff()).isEqualTo(Duration.ofMillis(250));
+					assertThat(properties.quotaDefaultWait()).isEqualTo(Duration.ofSeconds(7));
+				});
+	}
+
+	@Test
+	@DisplayName("main application.yaml의 rate-per-second·ramp-up-seconds 줄을 env 없이 바인딩하면(빈 값) 기동이 실패하지 않고 기본값이다")
+	void bindsDefaultRateFromMainApplicationYamlWithoutEnv() throws IOException {
+		List<PropertySource<?>> mainYaml = new YamlPropertySourceLoader()
+				.load("main-application-yaml", new FileSystemResource("src/main/resources/application.yaml"));
+		assertThat(mainYaml).isNotEmpty();
+
+		propertiesRunner
+				.withInitializer(context -> mainYaml.forEach(context.getEnvironment().getPropertySources()::addLast))
+				.withSystemProperties(
+						"DAILY_QUESTION_OPENED_NOTIFICATION_RATE_PER_SECOND=",
+						"DAILY_QUESTION_OPENED_NOTIFICATION_RAMP_UP_SECONDS=")
+				.run(context -> {
+					assertThat(context).hasNotFailed();
+
+					assertThat(context.getEnvironment().getProperty("notification.daily-question-opened.rate-per-second"))
+							.isEmpty();
+					assertThat(context.getEnvironment().getProperty("notification.daily-question-opened.ramp-up-seconds"))
+							.isEmpty();
+					DailyQuestionOpenedNotificationProperties properties =
+							context.getBean(DailyQuestionOpenedNotificationProperties.class);
+					assertThat(properties.ratePerSecond()).isEqualTo(8000);
+					assertThat(properties.rampUpSeconds()).isEqualTo(60);
+				});
+	}
+
+	@Test
+	@DisplayName("main application.yaml의 rate-per-second·ramp-up-seconds 줄은 env 값을 받는다")
+	void bindsRateFromMainApplicationYamlEnv() throws IOException {
+		List<PropertySource<?>> mainYaml = new YamlPropertySourceLoader()
+				.load("main-application-yaml", new FileSystemResource("src/main/resources/application.yaml"));
+
+		propertiesRunner
+				.withInitializer(context -> mainYaml.forEach(context.getEnvironment().getPropertySources()::addLast))
+				.withSystemProperties(
+						"DAILY_QUESTION_OPENED_NOTIFICATION_RATE_PER_SECOND=1234",
+						"DAILY_QUESTION_OPENED_NOTIFICATION_RAMP_UP_SECONDS=5")
+				.run(context -> {
+					assertThat(context).hasNotFailed();
+
+					DailyQuestionOpenedNotificationProperties properties =
+							context.getBean(DailyQuestionOpenedNotificationProperties.class);
+					assertThat(properties.ratePerSecond()).isEqualTo(1234);
+					assertThat(properties.rampUpSeconds()).isEqualTo(5);
+				});
+	}
+
+	@Test
 	@DisplayName("parallelism이 있으면 바인딩된 빈이 그 값을 갖는다")
 	void bindsGivenParallelism() {
 		propertiesRunner
@@ -252,6 +352,15 @@ class DailyQuestionOpenedNotificationPropertiesTest extends UnitTest {
 
 					assertThat(context.getBean(ScheduledTaskHolder.class).getScheduledTasks()).isEmpty();
 				});
+	}
+
+	private static void assertRateAndRetry(DailyQuestionOpenedNotificationProperties properties, int ratePerSecond,
+			int rampUpSeconds, int maxRetries, int retryInitialBackoffMs, int quotaDefaultWaitSeconds) {
+		assertThat(properties.ratePerSecond()).isEqualTo(ratePerSecond);
+		assertThat(properties.rampUpSeconds()).isEqualTo(rampUpSeconds);
+		assertThat(properties.maxRetries()).isEqualTo(maxRetries);
+		assertThat(properties.retryInitialBackoffMs()).isEqualTo(retryInitialBackoffMs);
+		assertThat(properties.quotaDefaultWaitSeconds()).isEqualTo(quotaDefaultWaitSeconds);
 	}
 
 	private List<String> cronExpressions(ScheduledTaskHolder holder) {
