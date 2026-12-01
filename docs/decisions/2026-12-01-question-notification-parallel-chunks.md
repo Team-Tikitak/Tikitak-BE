@@ -45,4 +45,5 @@
 - **커넥션.** 배치가 Hikari 풀을 최대 병렬도 + 1개까지 쓴다. 측정(풀 10)에서는 획득 대기가 작았고 샘플 기준 active 최대 3이었다(결과 문서 3·4절). 운영 풀 크기는 확인하지 않았다.
 - **지표 의미 변경.** `recipient.query.duration`을 #239까지의 값과 바로 비교하면 안 된다. 병렬일 때 작업 스레드 타이머 sum은 `elapsedMs`를 넘는다(README 11-4, 결과 문서 9절).
 - 배치는 여전히 스케줄러 스레드(풀 1)를 끝날 때까지 잡는다(지금과 같음).
+- **완료 대기는 executor 종료 설정에 기댄다.** 전용 executor는 `waitForTasksToCompleteOnShutdown=true`라 종료 시 `shutdown()`으로 큐에 있던 청크도 실행한다(`AsyncConfig`). 이 설정을 끄면 Spring이 `shutdownNow`로 큐의 청크를 버리고, 그 청크의 future가 끝나지 않아 배치 스레드가 완료 대기에서 멈출 수 있다(세마포어도 반환되지 않음). 설정은 `AsyncConfigTest`가 고정한다(2026-12-01 critic 지적).
 - 측정은 이 PC·로컬 Docker Postgres 기준이다. 운영 DB에서의 100만 count 쿼리(로컬 약 3.6~4.0초)와 키셋 1,003회 시간은 미확인이다.
