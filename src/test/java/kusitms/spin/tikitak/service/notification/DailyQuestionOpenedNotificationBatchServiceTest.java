@@ -6,6 +6,8 @@ import io.micrometer.core.instrument.Timer;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import kusitms.spin.tikitak.domain.member.enums.MemberStatus;
 import kusitms.spin.tikitak.domain.notification.dto.NotificationPayload;
+import kusitms.spin.tikitak.domain.notification.entity.NotificationBatchRun;
+import kusitms.spin.tikitak.domain.notification.enums.NotificationBatchRunStatus;
 import kusitms.spin.tikitak.domain.notification.enums.NotificationType;
 import kusitms.spin.tikitak.domain.team.enums.TeamMemberStatus;
 import kusitms.spin.tikitak.domain.team.enums.TeamStatus;
@@ -13,6 +15,7 @@ import kusitms.spin.tikitak.global.config.DailyQuestionOpenedNotificationPropert
 import kusitms.spin.tikitak.global.time.KstDateProvider;
 import kusitms.spin.tikitak.repository.feed.FeedImageRepository;
 import kusitms.spin.tikitak.repository.notification.MemberDeviceTokenRepository;
+import kusitms.spin.tikitak.repository.notification.NotificationBatchRunRepository;
 import kusitms.spin.tikitak.repository.notification.NotificationRepository;
 import kusitms.spin.tikitak.repository.notification.projection.DeviceTokenRow;
 import kusitms.spin.tikitak.repository.team.TeamMemberRepository;
@@ -37,6 +40,8 @@ import org.springframework.scheduling.annotation.Scheduled;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
@@ -44,12 +49,14 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -63,6 +70,7 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.BDDMockito.given;
 import static org.mockito.BDDMockito.willAnswer;
@@ -91,6 +99,10 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 	@Mock
 	private NotificationService notificationService;
 
+	/** 진행 기록 리포지토리. 기본은 오늘 행을 새로 넣은 것으로 stub한다({@link #stubNewBatchRun}). */
+	@Mock
+	private NotificationBatchRunRepository batchRunRepository;
+
 	/** 배치가 실행마다 만드는 limiter 자리에 넣는 mock. stub하지 않으면 acquire는 기다리지 않는다. */
 	@Mock
 	private PushRateLimiter rateLimiter;
@@ -100,6 +112,19 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 	private static final Instant START = Instant.parse("2030-01-01T00:00:00Z");
 
 	private final FakeClock clock = new FakeClock(START);
+
+	/** 진행 기록 시각({@link #clock}의 UTC 벽시계). 가짜 시계를 옮기지 않는 테스트에서는 모든 쓰기 시각이 이 값이다. */
+	private static final LocalDateTime NOW = LocalDateTime.of(2030, 1, 1, 0, 0);
+
+	/** run_date 계산용 시계. UTC로는 2030-01-01이지만 KST로는 2030-01-02라 KST 날짜를 쓰는지 가른다. */
+	private static final Instant KST_NEXT_DAY_INSTANT = Instant.parse("2030-01-01T15:30:00Z");
+
+	private static final LocalDate KST_TODAY = LocalDate.of(2030, 1, 2);
+
+	private static final long RUN_ID = 77L;
+
+	private final KstDateProvider kstDateProvider =
+			new KstDateProvider(Clock.fixed(KST_NEXT_DAY_INSTANT, ZoneOffset.UTC), ZoneOffset.UTC);
 
 	/** 재시도 백오프 sleep 기록. 가짜 시계를 그만큼 옮긴다. 병렬 테스트에서도 쓰여 동기화한 목록을 쓴다. */
 	private final List<Duration> backoffSleeps = Collections.synchronizedList(new ArrayList<>());
@@ -116,6 +141,19 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 	@BeforeEach
 	void stubEmptyPushOnlyResult() {
 		lenient().when(notificationService.sendPushOnly(any(), any())).thenReturn(PushOnlyResult.empty());
+	}
+
+	/**
+	 * 오늘 행을 새로 넣은 경우(커서 0부터 시작, 실행 토큰 resume_count 0). 선점 분기를 보는 테스트는 이 stub을 덮어쓴다.
+	 */
+	@BeforeEach
+	void stubNewBatchRun() {
+		lenient().when(batchRunRepository.insertIfAbsent(anyString(), any(), anyString(), any())).thenReturn(1);
+		lenient().when(batchRunRepository.findByTypeAndRunDate(any(), any()))
+				.thenReturn(Optional.of(batchRun(NotificationBatchRunStatus.RUNNING, 0L, 0, NOW)));
+		// 커서·종료 UPDATE는 기본으로 1행(이 실행이 행을 쥐고 있음). mock 기본값 0이면 다른 실행이 선점한 것으로 본다.
+		lenient().when(batchRunRepository.advanceCursor(any(), any(), anyInt(), anyLong(), any())).thenReturn(1);
+		lenient().when(batchRunRepository.finish(any(), any(), anyInt(), any(), any(), any())).thenReturn(1);
 	}
 
 	@AfterEach
@@ -575,7 +613,7 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 
 		batchService(1000).sendDailyQuestionOpenedNotifications();
 
-		verifyNoInteractions(teamMemberRepository, deviceTokenRepository);
+		verifyNoInteractions(teamMemberRepository, deviceTokenRepository, batchRunRepository);
 		verify(notificationService, never()).sendPushOnly(any(), any());
 		verify(notificationService, never()).send(any(), any());
 		assertThat(meterRegistry.getMeters()).isEmpty();
@@ -665,7 +703,9 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 				realNotificationService,
 				properties(1000, 1),
 				meterRegistry,
-				Runnable::run
+				Runnable::run,
+				batchRunService(),
+				kstDateProvider
 		).sendDailyQuestionOpenedNotifications();
 
 		verify(notificationPersistService, never()).saveForActiveMember(any(), any(), anyBoolean());
@@ -929,7 +969,7 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 				Runnable::run, clock, (ratePerSecond, rampUpSeconds) -> rateLimiter,
 				duration -> {
 					throw new InterruptedException("shutdown");
-				});
+				}, batchRunService(), kstDateProvider);
 
 		boolean interrupted;
 		try {
@@ -994,6 +1034,498 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 		assertThat(scheduled.zone()).isEqualTo(KstDateProvider.KST_ZONE_ID);
 	}
 
+	@Test
+	@DisplayName("선점(새로 넣음): KST 오늘 날짜로 행을 넣고 커서 0부터 보내며, 청크마다 커서를 옮기고 끝나면 COMPLETED로 바꾼다")
+	void startsFromZeroAndCompletesWhenRowIsInserted() {
+		givenPushAvailable();
+		given(batchRunRepository.insertIfAbsent("DAILY_QUESTION_OPENED", KST_TODAY, "RUNNING", NOW)).willReturn(1);
+		givenCount(3L);
+		givenPage(0L, 2, List.of(1L, 2L));
+		givenPage(2L, 2, List.of(3L));
+		givenTokens(List.of(1L, 2L), row(11L, 1L, "t-11"));
+		givenTokens(List.of(3L), row(31L, 3L, "t-31"));
+
+		batchService(2).sendDailyQuestionOpenedNotifications();
+
+		verify(notificationService).sendPushOnly(eq(List.of(new PushTarget(1L, 11L, "t-11"))), any());
+		verify(notificationService).sendPushOnly(eq(List.of(new PushTarget(3L, 31L, "t-31"))), any());
+		verify(notificationService, times(2)).sendPushOnly(anyList(), any());
+		InOrder inOrder = inOrder(batchRunRepository);
+		inOrder.verify(batchRunRepository).insertIfAbsent("DAILY_QUESTION_OPENED", KST_TODAY, "RUNNING", NOW);
+		inOrder.verify(batchRunRepository).findByTypeAndRunDate(NotificationType.DAILY_QUESTION_OPENED, KST_TODAY);
+		inOrder.verify(batchRunRepository).advanceCursor(RUN_ID, NotificationBatchRunStatus.RUNNING, 0, 2L, NOW);
+		inOrder.verify(batchRunRepository).advanceCursor(RUN_ID, NotificationBatchRunStatus.RUNNING, 0, 3L, NOW);
+		inOrder.verify(batchRunRepository).finish(RUN_ID, NotificationBatchRunStatus.RUNNING, 0, NotificationBatchRunStatus.COMPLETED, NOW, NOW);
+		verifyNoMoreInteractions(batchRunRepository);
+		assertThat(sendCount("success")).isEqualTo(3.0);
+	}
+
+	@Test
+	@DisplayName("선점(COMPLETED): 같은 날 이미 끝난 실행이면 대상 조회·발송·상태 변경 없이 건너뛴다")
+	void skipsWhenTodayRunIsCompleted() {
+		givenPushAvailable();
+		givenExistingRun(batchRun(NotificationBatchRunStatus.COMPLETED, 500L, 0, NOW.minusHours(1)));
+
+		batchService(1000).sendDailyQuestionOpenedNotifications();
+
+		verifySkippedWithoutSending();
+	}
+
+	@Test
+	@DisplayName("선점(최근 RUNNING): heartbeat가 정확히 10분 전이면 아직 진행 중으로 보고 건너뛴다")
+	void skipsWhenRunningHeartbeatIsWithinTenMinutes() {
+		givenPushAvailable();
+		givenExistingRun(batchRun(NotificationBatchRunStatus.RUNNING, 500L, 0, NOW.minusMinutes(10)));
+
+		batchService(1000).sendDailyQuestionOpenedNotifications();
+
+		verifySkippedWithoutSending();
+	}
+
+	@Test
+	@DisplayName("선점(오래된 RUNNING): heartbeat가 10분 넘게 멈췄으면 읽은 상태·heartbeat 조건으로 선점하고 커서 다음 회원부터 이어 보낸다")
+	void resumesStaleRunningFromCursor() {
+		givenPushAvailable();
+		LocalDateTime staleHeartbeat = NOW.minusMinutes(10).minusNanos(1_000);
+		givenExistingRun(batchRun(NotificationBatchRunStatus.RUNNING, 500L, 0, staleHeartbeat));
+		given(batchRunRepository.claim(RUN_ID, NotificationBatchRunStatus.RUNNING, staleHeartbeat,
+				NotificationBatchRunStatus.RUNNING, NOW)).willReturn(1);
+		givenCount(10L);
+		givenPage(500L, 1000, List.of(501L));
+		givenTokens(List.of(501L), row(5011L, 501L, "t-5011"));
+
+		batchService(1000).sendDailyQuestionOpenedNotifications();
+
+		verifyResumedFrom(500L, 501L, 1, new PushTarget(501L, 5011L, "t-5011"));
+	}
+
+	@Test
+	@DisplayName("선점(FAILED, resume_count 2 < 3): 조건부 UPDATE로 선점하고 커서 다음 회원부터 이어 보낸다")
+	void resumesFailedRunUnderResumeLimitFromCursor() {
+		givenPushAvailable();
+		LocalDateTime failedAt = NOW.minusMinutes(1);
+		givenExistingRun(batchRun(NotificationBatchRunStatus.FAILED, 300L, 2, failedAt));
+		given(batchRunRepository.claim(RUN_ID, NotificationBatchRunStatus.FAILED, failedAt,
+				NotificationBatchRunStatus.RUNNING, NOW)).willReturn(1);
+		givenCount(10L);
+		givenPage(300L, 1000, List.of(301L));
+		givenTokens(List.of(301L), row(3011L, 301L, "t-3011"));
+
+		batchService(1000).sendDailyQuestionOpenedNotifications();
+
+		verifyResumedFrom(300L, 301L, 3, new PushTarget(301L, 3011L, "t-3011"));
+	}
+
+	@Test
+	@DisplayName("선점(FAILED 소진): resume_count가 3이면 선점하지 않고 건너뛴다")
+	void skipsFailedRunWhenResumesAreExhausted() {
+		givenPushAvailable();
+		givenExistingRun(batchRun(NotificationBatchRunStatus.FAILED, 300L, 3, NOW.minusHours(1)));
+
+		batchService(1000).sendDailyQuestionOpenedNotifications();
+
+		verifySkippedWithoutSending();
+	}
+
+	@Test
+	@DisplayName("선점: 조건부 UPDATE 영향 행이 0이면(다른 인스턴스가 먼저 선점) 발송 없이 건너뛴다")
+	void skipsWhenClaimUpdateAffectsNoRow() {
+		givenPushAvailable();
+		LocalDateTime staleHeartbeat = NOW.minusHours(1);
+		givenExistingRun(batchRun(NotificationBatchRunStatus.RUNNING, 500L, 0, staleHeartbeat));
+		given(batchRunRepository.claim(RUN_ID, NotificationBatchRunStatus.RUNNING, staleHeartbeat,
+				NotificationBatchRunStatus.RUNNING, NOW)).willReturn(0);
+
+		batchService(1000).sendDailyQuestionOpenedNotifications();
+
+		verifyNoInteractions(teamMemberRepository, deviceTokenRepository);
+		verify(notificationService, never()).sendPushOnly(any(), any());
+		verify(batchRunRepository, never()).advanceCursor(any(), any(), anyInt(), anyLong(), any());
+		verify(batchRunRepository, never()).finish(any(), any(), anyInt(), any(), any(), any());
+	}
+
+	@Test
+	@DisplayName("선점 INSERT가 실패하면 같은 예외를 전파하고 대상 조회·발송·상태 변경을 하지 않는다")
+	void propagatesInsertFailureWithoutSending() {
+		givenPushAvailable();
+		RuntimeException insertFailure = new RuntimeException("insert failed");
+		given(batchRunRepository.insertIfAbsent(anyString(), any(), anyString(), any())).willThrow(insertFailure);
+
+		assertThatThrownBy(() -> batchService(1000).sendDailyQuestionOpenedNotifications()).isSameAs(insertFailure);
+
+		verifyNoInteractions(teamMemberRepository, deviceTokenRepository);
+		verify(notificationService, never()).sendPushOnly(any(), any());
+		verify(batchRunRepository, never()).finish(any(), any(), anyInt(), any(), any(), any());
+		assertThat(meterRegistry.getMeters()).isEmpty();
+	}
+
+	@Test
+	@DisplayName("재개 스케줄러: 오늘 행이 없으면 행을 넣지 않고 아무것도 하지 않는다")
+	void resumeDoesNothingWhenTodayRunIsMissing() {
+		givenPushAvailable();
+		given(batchRunRepository.findByTypeAndRunDate(NotificationType.DAILY_QUESTION_OPENED, KST_TODAY))
+				.willReturn(Optional.empty());
+
+		batchService(1000).resumeDailyQuestionOpenedNotifications();
+
+		verify(batchRunRepository, never()).insertIfAbsent(anyString(), any(), anyString(), any());
+		verifySkippedWithoutSending();
+	}
+
+	@Test
+	@DisplayName("재개 스케줄러: 오늘 행이 오래된 RUNNING이면 행을 넣지 않고 선점해 커서 다음 회원부터 이어 보낸다")
+	void resumeContinuesStaleRunningFromCursor() {
+		givenPushAvailable();
+		LocalDateTime staleHeartbeat = NOW.minusMinutes(30);
+		given(batchRunRepository.findByTypeAndRunDate(NotificationType.DAILY_QUESTION_OPENED, KST_TODAY))
+				.willReturn(Optional.of(batchRun(NotificationBatchRunStatus.RUNNING, 500L, 1, staleHeartbeat)));
+		given(batchRunRepository.claim(RUN_ID, NotificationBatchRunStatus.RUNNING, staleHeartbeat,
+				NotificationBatchRunStatus.RUNNING, NOW)).willReturn(1);
+		givenCount(10L);
+		givenPage(500L, 1000, List.of(501L));
+		givenTokens(List.of(501L), row(5011L, 501L, "t-5011"));
+
+		batchService(1000).resumeDailyQuestionOpenedNotifications();
+
+		verify(batchRunRepository, never()).insertIfAbsent(anyString(), any(), anyString(), any());
+		verifyResumedFrom(500L, 501L, 2, new PushTarget(501L, 5011L, "t-5011"));
+	}
+
+	@Test
+	@DisplayName("재개 스케줄러: FCM이 설정되지 않았으면 진행 기록을 읽지 않는다")
+	void resumeSkipsWhenPushIsNotAvailable() {
+		given(notificationService.isPushAvailable()).willReturn(false);
+
+		batchService(1000).resumeDailyQuestionOpenedNotifications();
+
+		verifyNoInteractions(teamMemberRepository, deviceTokenRepository, batchRunRepository);
+	}
+
+	@Test
+	@DisplayName("재개 스케줄러는 기동 5분 뒤부터, 이전 실행이 끝난 뒤 5분 간격으로 돈다")
+	void resumeIsScheduledWithFiveMinuteFixedDelay() throws NoSuchMethodException {
+		Scheduled scheduled = DailyQuestionOpenedNotificationBatchService.class
+				.getMethod("resumeDailyQuestionOpenedNotifications")
+				.getAnnotation(Scheduled.class);
+
+		assertThat(scheduled).isNotNull();
+		assertThat(scheduled.fixedDelay()).isEqualTo(5L);
+		assertThat(scheduled.initialDelay()).isEqualTo(5L);
+		assertThat(scheduled.timeUnit()).isEqualTo(TimeUnit.MINUTES);
+		assertThat(scheduled.cron()).isEmpty();
+	}
+
+	@Test
+	@DisplayName("키셋 페이지 조회가 실패하면 앞 청크 커서까지 옮긴 뒤 FAILED로 바꾸고 같은 예외 객체를 전파한다")
+	void marksFailedThenPropagatesSamePageFailure() {
+		givenPushAvailable();
+		givenCount(3L);
+		givenPage(0L, 2, List.of(1L, 2L));
+		givenTokens(List.of(1L, 2L), row(11L, 1L, "t-11"));
+		RuntimeException pageFailure = new RuntimeException("page query failed");
+		given(teamMemberRepository.findDistinctMemberIdsWithActiveMembership(
+				MemberStatus.ACTIVE, TeamMemberStatus.ACTIVE, TeamStatus.ACTIVE, 2L, 2))
+				.willThrow(pageFailure);
+
+		assertThatThrownBy(() -> batchService(2).sendDailyQuestionOpenedNotifications()).isSameAs(pageFailure);
+
+		InOrder inOrder = inOrder(batchRunRepository);
+		inOrder.verify(batchRunRepository).advanceCursor(RUN_ID, NotificationBatchRunStatus.RUNNING, 0, 2L, NOW);
+		inOrder.verify(batchRunRepository).finish(RUN_ID, NotificationBatchRunStatus.RUNNING, 0, NotificationBatchRunStatus.FAILED, NOW, null);
+		verify(batchRunRepository, never()).finish(eq(RUN_ID), any(), anyInt(), eq(NotificationBatchRunStatus.COMPLETED), any(), any());
+	}
+
+	@Test
+	@DisplayName("FAILED UPDATE가 실패해도 원래 페이지 조회 예외 객체를 그대로 전파한다")
+	void propagatesOriginalFailureWhenMarkingFailedFails() {
+		givenPushAvailable();
+		givenCount(1L);
+		RuntimeException pageFailure = new RuntimeException("page query failed");
+		given(teamMemberRepository.findDistinctMemberIdsWithActiveMembership(
+				MemberStatus.ACTIVE, TeamMemberStatus.ACTIVE, TeamStatus.ACTIVE, 0L, 1000))
+				.willThrow(pageFailure);
+		given(batchRunRepository.finish(RUN_ID, NotificationBatchRunStatus.RUNNING, 0, NotificationBatchRunStatus.FAILED, NOW, null))
+				.willThrow(new RuntimeException("db down"));
+
+		assertThatThrownBy(() -> batchService(1000).sendDailyQuestionOpenedNotifications()).isSameAs(pageFailure);
+
+		verify(batchRunRepository).finish(RUN_ID, NotificationBatchRunStatus.RUNNING, 0, NotificationBatchRunStatus.FAILED, NOW, null);
+	}
+
+	@Test
+	@DisplayName("선점 뒤 대상 수 조회가 실패하면 FAILED로 바꾸고 같은 예외 객체를 전파한다")
+	void marksFailedWhenCountFails() {
+		givenPushAvailable();
+		RuntimeException countFailure = new RuntimeException("db down");
+		given(teamMemberRepository.countDistinctMemberIdsWithActiveMembership(
+				MemberStatus.ACTIVE, TeamMemberStatus.ACTIVE, TeamStatus.ACTIVE)).willThrow(countFailure);
+
+		assertThatThrownBy(() -> batchService(1000).sendDailyQuestionOpenedNotifications()).isSameAs(countFailure);
+
+		verify(batchRunRepository).finish(RUN_ID, NotificationBatchRunStatus.RUNNING, 0, NotificationBatchRunStatus.FAILED, NOW, null);
+		verify(notificationService, never()).sendPushOnly(any(), any());
+	}
+
+	@Test
+	@DisplayName("청크 작업에서 Error가 빠져나오면 그 청크는 커서를 옮기지 않고, FAILED로 바꾼 뒤 같은 Error 객체를 전파한다")
+	void marksFailedAndDoesNotAdvanceCursorPastChunkWithEscapedError() {
+		givenPushAvailable();
+		givenCount(2L);
+		givenPage(0L, 1, List.of(1L));
+		givenPage(1L, 1, List.of(2L));
+		givenPage(2L, 1, List.of());
+		givenTokens(List.of(1L), row(11L, 1L, "t-11"));
+		givenTokens(List.of(2L), row(21L, 2L, "t-21"));
+		Error chunkError = new Error("chunk task failed");
+		given(notificationService.sendPushOnly(eq(List.of(new PushTarget(2L, 21L, "t-21"))), any()))
+				.willThrow(chunkError);
+
+		assertThatThrownBy(() -> batchService(1).sendDailyQuestionOpenedNotifications()).isSameAs(chunkError);
+
+		InOrder inOrder = inOrder(batchRunRepository);
+		inOrder.verify(batchRunRepository).advanceCursor(RUN_ID, NotificationBatchRunStatus.RUNNING, 0, 1L, NOW);
+		inOrder.verify(batchRunRepository).finish(RUN_ID, NotificationBatchRunStatus.RUNNING, 0, NotificationBatchRunStatus.FAILED, NOW, null);
+		verify(batchRunRepository, never()).advanceCursor(RUN_ID, NotificationBatchRunStatus.RUNNING, 0, 2L, NOW);
+		verify(batchRunRepository, never()).finish(eq(RUN_ID), any(), anyInt(), eq(NotificationBatchRunStatus.COMPLETED), any(), any());
+	}
+
+	@Test
+	@DisplayName("COMPLETED UPDATE가 실패해도 예외 없이 정상 반환하고 배치 종료 지표를 남긴다")
+	void returnsNormallyWhenMarkingCompletedFails() {
+		givenPushAvailable();
+		givenCount(1L);
+		givenPage(0L, 1000, List.of(1L));
+		givenTokens(List.of(1L), row(11L, 1L, "t-11"));
+		given(batchRunRepository.finish(RUN_ID, NotificationBatchRunStatus.RUNNING, 0, NotificationBatchRunStatus.COMPLETED, NOW, NOW))
+				.willThrow(new RuntimeException("db down"));
+
+		assertThatCode(() -> batchService(1000).sendDailyQuestionOpenedNotifications()).doesNotThrowAnyException();
+
+		verify(notificationService, times(1)).sendPushOnly(anyList(), any());
+		verify(batchRunRepository).finish(RUN_ID, NotificationBatchRunStatus.RUNNING, 0, NotificationBatchRunStatus.COMPLETED, NOW, NOW);
+		verify(batchRunRepository, never()).finish(eq(RUN_ID), any(), anyInt(), eq(NotificationBatchRunStatus.FAILED), any(), any());
+		assertThat(timer("notification.batch.duration").count()).isEqualTo(1L);
+	}
+
+	@Test
+	@DisplayName("커서 UPDATE가 실패해도 다음 청크 발송을 계속하고, 다음 완료 때 더 뒤 커서를 쓴다")
+	void continuesSendingWhenCursorUpdateFails() {
+		givenPushAvailable();
+		givenCount(2L);
+		givenPage(0L, 1, List.of(1L));
+		givenPage(1L, 1, List.of(2L));
+		givenPage(2L, 1, List.of());
+		givenTokens(List.of(1L), row(11L, 1L, "t-11"));
+		givenTokens(List.of(2L), row(21L, 2L, "t-21"));
+		given(batchRunRepository.advanceCursor(RUN_ID, NotificationBatchRunStatus.RUNNING, 0, 1L, NOW)).willThrow(new RuntimeException("db down"));
+
+		assertThatCode(() -> batchService(1).sendDailyQuestionOpenedNotifications()).doesNotThrowAnyException();
+
+		verify(notificationService).sendPushOnly(eq(List.of(new PushTarget(2L, 21L, "t-21"))), any());
+		verify(notificationService, times(2)).sendPushOnly(anyList(), any());
+		verify(batchRunRepository).advanceCursor(RUN_ID, NotificationBatchRunStatus.RUNNING, 0, 2L, NOW);
+		verify(batchRunRepository).finish(RUN_ID, NotificationBatchRunStatus.RUNNING, 0, NotificationBatchRunStatus.COMPLETED, NOW, NOW);
+		assertThat(sendCount("success")).isEqualTo(2.0);
+		assertThat(sendCount("failure")).isEqualTo(0.0);
+	}
+
+	@Test
+	@DisplayName("병렬(병렬도 2): 뒤 청크들이 먼저 끝나도 커서는 옮기지 않고, 첫 청크가 끝나면 연속 완료 구간의 끝까지 한 번에 옮긴다")
+	void advancesCursorOnlyToEndOfContiguousCompletedChunks() {
+		givenPushAvailable();
+		givenCount(3L);
+		givenPage(0L, 1, List.of(1L));
+		givenPage(1L, 1, List.of(2L));
+		givenPage(2L, 1, List.of(3L));
+		givenPage(3L, 1, List.of());
+		givenTokens(List.of(1L), row(11L, 1L, "t-11"));
+		givenTokens(List.of(2L), row(21L, 2L, "t-21"));
+		givenTokens(List.of(3L), row(31L, 3L, "t-31"));
+		List<PushTarget> firstBundle = List.of(new PushTarget(1L, 11L, "t-11"));
+		CountDownLatch releaseFirst = new CountDownLatch(1);
+		willAnswer(invocation -> {
+			if (firstBundle.equals(invocation.getArgument(0)) && !releaseFirst.await(5, TimeUnit.SECONDS)) {
+				throw new AssertionError("first chunk was not released");
+			}
+			return PushOnlyResult.empty();
+		}).given(notificationService).sendPushOnly(any(), any());
+		ThreadPoolExecutor pool = (ThreadPoolExecutor)pool(2);
+		FutureTask<Void> batch = new FutureTask<>(
+				batchService(1, 2, pool)::sendDailyQuestionOpenedNotifications, null);
+		start(batch);
+
+		// 첫 청크가 한 스레드를 막고 있는 동안 2·3번째 청크 작업이 다른 스레드에서 모두 끝날 때까지 기다린다.
+		awaitCompletedTasks(pool, 2);
+		verify(notificationService).sendPushOnly(eq(List.of(new PushTarget(3L, 31L, "t-31"))), any());
+		verify(batchRunRepository, never()).advanceCursor(any(), any(), anyInt(), anyLong(), any());
+		releaseFirst.countDown();
+
+		assertThatCode(() -> batch.get(5, TimeUnit.SECONDS)).doesNotThrowAnyException();
+		verify(batchRunRepository).advanceCursor(RUN_ID, NotificationBatchRunStatus.RUNNING, 0, 3L, NOW);
+		verify(batchRunRepository, times(1)).advanceCursor(any(), any(), anyInt(), anyLong(), any());
+		verify(batchRunRepository).finish(RUN_ID, NotificationBatchRunStatus.RUNNING, 0, NotificationBatchRunStatus.COMPLETED, NOW, NOW);
+	}
+
+	@Test
+	@DisplayName("첫 acquire가 인터럽트된 청크는 끝난 것으로 치지 않아 커서가 그 앞에서 멈추고, 배치는 예외 없이 끝나며 COMPLETED 대신 FAILED로 기록한다")
+	void doesNotAdvanceCursorPastInterruptedChunkAndMarksFailed() throws InterruptedException {
+		givenPushAvailable();
+		givenCount(3L);
+		givenPage(0L, 1, List.of(1L));
+		givenPage(1L, 1, List.of(2L));
+		givenPage(2L, 1, List.of(3L));
+		givenPage(3L, 1, List.of());
+		givenTokens(List.of(1L), row(11L, 1L, "t-11"));
+		givenTokens(List.of(2L), row(21L, 2L, "t-21"));
+		givenTokens(List.of(3L), row(31L, 3L, "t-31"));
+		AtomicInteger acquires = new AtomicInteger();
+		willAnswer(invocation -> {
+			if (acquires.incrementAndGet() == 2) {
+				throw new InterruptedException("shutdown");
+			}
+			return null;
+		}).given(rateLimiter).acquire(anyInt());
+
+		boolean interrupted;
+		try {
+			assertThatCode(() -> batchService(1).sendDailyQuestionOpenedNotifications()).doesNotThrowAnyException();
+		} finally {
+			// 동기 executor라 이 테스트 스레드의 플래그다. 다른 테스트에 남지 않게 지운다.
+			interrupted = Thread.interrupted();
+		}
+
+		assertThat(interrupted).isTrue();
+		verify(notificationService, never()).sendPushOnly(eq(List.of(new PushTarget(2L, 21L, "t-21"))), any());
+		verify(notificationService).sendPushOnly(eq(List.of(new PushTarget(3L, 31L, "t-31"))), any());
+		verify(batchRunRepository).advanceCursor(RUN_ID, NotificationBatchRunStatus.RUNNING, 0, 1L, NOW);
+		verify(batchRunRepository, times(1)).advanceCursor(any(), any(), anyInt(), anyLong(), any());
+		verify(batchRunRepository).finish(RUN_ID, NotificationBatchRunStatus.RUNNING, 0,
+				NotificationBatchRunStatus.FAILED, NOW, null);
+		verify(batchRunRepository, never()).finish(any(), any(), anyInt(), eq(NotificationBatchRunStatus.COMPLETED),
+				any(), any());
+		// 회원 집계는 커밋 2 그대로: 보내지 못한 묶음의 회원 2만 failure
+		assertThat(sendCount("success")).isEqualTo(2.0);
+		assertThat(sendCount("failure")).isEqualTo(1.0);
+		assertThat(timer("notification.batch.duration").count()).isEqualTo(1L);
+	}
+
+	@Test
+	@DisplayName("재시도 대기가 인터럽트된 청크도 끝난 것으로 치지 않아 커서를 옮기지 않고, 배치는 FAILED로 기록한다(회원은 success)")
+	void doesNotAdvanceCursorPastChunkInterruptedDuringRetryWaitAndMarksFailed() {
+		givenPushAvailable();
+		givenCount(1L);
+		givenPage(0L, 1000, List.of(1L));
+		givenTokens(List.of(1L), row(11L, 1L, "t-11"));
+		List<PushTarget> all = List.of(new PushTarget(1L, 11L, "t-11"));
+		given(notificationService.sendPushOnly(eq(all), any())).willReturn(new PushOnlyResult(all, false, null));
+		DailyQuestionOpenedNotificationBatchService batchService = new DailyQuestionOpenedNotificationBatchService(
+				teamMemberRepository, deviceTokenRepository, notificationService, properties(1000, 1), meterRegistry,
+				Runnable::run, clock, (ratePerSecond, rampUpSeconds) -> rateLimiter,
+				duration -> {
+					throw new InterruptedException("shutdown");
+				}, batchRunService(), kstDateProvider);
+
+		try {
+			assertThatCode(batchService::sendDailyQuestionOpenedNotifications).doesNotThrowAnyException();
+		} finally {
+			Thread.interrupted();
+		}
+
+		verify(batchRunRepository, never()).advanceCursor(any(), any(), anyInt(), anyLong(), any());
+		verify(batchRunRepository).finish(RUN_ID, NotificationBatchRunStatus.RUNNING, 0,
+				NotificationBatchRunStatus.FAILED, NOW, null);
+		verify(batchRunRepository, never()).finish(any(), any(), anyInt(), eq(NotificationBatchRunStatus.COMPLETED),
+				any(), any());
+		assertThat(sendCount("success")).isEqualTo(1.0);
+		assertThat(exhaustedCount()).isEqualTo(1.0);
+	}
+
+	@Test
+	@DisplayName("선점 토큰: 커서 UPDATE가 0행이면(다른 실행이 선점) 그 뒤로 커서·종료 UPDATE를 하지 않고, 발송은 계속한다")
+	void stopsWritingProgressAfterCursorUpdateAffectsNoRow() {
+		givenPushAvailable();
+		givenCount(3L);
+		givenPage(0L, 1, List.of(1L));
+		givenPage(1L, 1, List.of(2L));
+		givenPage(2L, 1, List.of(3L));
+		givenPage(3L, 1, List.of());
+		givenTokens(List.of(1L), row(11L, 1L, "t-11"));
+		givenTokens(List.of(2L), row(21L, 2L, "t-21"));
+		givenTokens(List.of(3L), row(31L, 3L, "t-31"));
+		given(batchRunRepository.advanceCursor(RUN_ID, NotificationBatchRunStatus.RUNNING, 0, 1L, NOW)).willReturn(0);
+
+		assertThatCode(() -> batchService(1).sendDailyQuestionOpenedNotifications()).doesNotThrowAnyException();
+
+		verify(notificationService, times(3)).sendPushOnly(anyList(), any());
+		verify(batchRunRepository).advanceCursor(RUN_ID, NotificationBatchRunStatus.RUNNING, 0, 1L, NOW);
+		verify(batchRunRepository, times(1)).advanceCursor(any(), any(), anyInt(), anyLong(), any());
+		verify(batchRunRepository, never()).finish(any(), any(), anyInt(), any(), any(), any());
+		assertThat(sendCount("success")).isEqualTo(3.0);
+	}
+
+	@Test
+	@DisplayName("선점 토큰: 재개한 실행은 선점 때 확정한 resume_count를 커서·종료 UPDATE 조건으로 쓴다")
+	void usesClaimedResumeCountAsRunTokenForUpdates() {
+		givenPushAvailable();
+		LocalDateTime failedAt = NOW.minusMinutes(1);
+		givenExistingRun(batchRun(NotificationBatchRunStatus.FAILED, 300L, 1, failedAt));
+		given(batchRunRepository.claim(RUN_ID, NotificationBatchRunStatus.FAILED, failedAt,
+				NotificationBatchRunStatus.RUNNING, NOW)).willReturn(1);
+		givenCount(1L);
+		givenPage(300L, 1000, List.of(301L));
+		givenTokens(List.of(301L), row(3011L, 301L, "t-3011"));
+
+		batchService(1000).sendDailyQuestionOpenedNotifications();
+
+		verify(batchRunRepository).advanceCursor(RUN_ID, NotificationBatchRunStatus.RUNNING, 2, 301L, NOW);
+		verify(batchRunRepository).finish(RUN_ID, NotificationBatchRunStatus.RUNNING, 2,
+				NotificationBatchRunStatus.COMPLETED, NOW, NOW);
+		verify(batchRunRepository, never()).advanceCursor(any(), any(), eq(0), anyLong(), any());
+		verify(batchRunRepository, never()).finish(any(), any(), eq(0), any(), any(), any());
+	}
+
+	private void givenExistingRun(NotificationBatchRun existing) {
+		given(batchRunRepository.insertIfAbsent("DAILY_QUESTION_OPENED", KST_TODAY, "RUNNING", NOW)).willReturn(0);
+		given(batchRunRepository.findByTypeAndRunDate(NotificationType.DAILY_QUESTION_OPENED, KST_TODAY))
+				.willReturn(Optional.of(existing));
+	}
+
+	/** 건너뛴 분기: 대상 조회·발송·선점·커서·종료 UPDATE가 모두 없다. */
+	private void verifySkippedWithoutSending() {
+		verifyNoInteractions(teamMemberRepository, deviceTokenRepository);
+		verify(notificationService, never()).sendPushOnly(any(), any());
+		verify(batchRunRepository, never()).claim(any(), any(), any(), any(), any());
+		verify(batchRunRepository, never()).advanceCursor(any(), any(), anyInt(), anyLong(), any());
+		verify(batchRunRepository, never()).finish(any(), any(), anyInt(), any(), any(), any());
+		assertThat(meterRegistry.getMeters()).isEmpty();
+	}
+
+	/** 재개 분기: 커서 다음 페이지 하나(회원 1명)를 보내고 그 회원까지 커서를 옮긴 뒤 COMPLETED. 두 UPDATE는 선점 때 확정한 재개 횟수를 조건으로 쓴다. */
+	private void verifyResumedFrom(long cursor, long memberId, int claimedResumeCount, PushTarget target) {
+		verify(teamMemberRepository).findDistinctMemberIdsWithActiveMembership(
+				MemberStatus.ACTIVE, TeamMemberStatus.ACTIVE, TeamStatus.ACTIVE, cursor, 1000);
+		verify(teamMemberRepository, never()).findDistinctMemberIdsWithActiveMembership(
+				any(), any(), any(), eq(0L), anyInt());
+		verify(notificationService).sendPushOnly(eq(List.of(target)), any());
+		verify(notificationService, times(1)).sendPushOnly(anyList(), any());
+		InOrder inOrder = inOrder(batchRunRepository);
+		inOrder.verify(batchRunRepository).advanceCursor(RUN_ID, NotificationBatchRunStatus.RUNNING, claimedResumeCount, memberId,
+				NOW);
+		inOrder.verify(batchRunRepository).finish(RUN_ID, NotificationBatchRunStatus.RUNNING, claimedResumeCount,
+				NotificationBatchRunStatus.COMPLETED, NOW, NOW);
+	}
+
+	/** 스레드 풀이 끝낸 작업 수가 {@code count}에 이를 때까지 기다린다. 제한 시간을 넘으면 실패한다. */
+	private static void awaitCompletedTasks(ThreadPoolExecutor pool, long count) {
+		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+		while (pool.getCompletedTaskCount() < count) {
+			if (System.nanoTime() - deadline > 0) {
+				throw new AssertionError("pool did not complete " + count + " tasks: " + pool.getCompletedTaskCount());
+			}
+			Thread.onSpinWait();
+		}
+	}
+
 	/** 동기 executor: 청크 작업을 배치 스레드에서 바로 돌려 이전과 같은 호출 순서를 단언할 수 있다. */
 	private DailyQuestionOpenedNotificationBatchService batchService(int chunkSize) {
 		return batchService(chunkSize, 1, Runnable::run);
@@ -1029,8 +1561,29 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 				duration -> {
 					backoffSleeps.add(duration);
 					clock.advance(duration);
-				}
+				},
+				batchRunService(),
+				kstDateProvider
 		);
+	}
+
+	/** {@link #batchRunRepository} mock과 가짜 시계로 만든 실제 진행 기록 서비스. 선점 규칙까지 함께 검증한다. */
+	private NotificationBatchRunService batchRunService() {
+		return new NotificationBatchRunService(batchRunRepository, clock);
+	}
+
+	private static NotificationBatchRun batchRun(NotificationBatchRunStatus status, long lastCompletedMemberId,
+			int resumeCount, LocalDateTime heartbeatAt) {
+		return NotificationBatchRun.builder()
+				.id(RUN_ID)
+				.type(NotificationType.DAILY_QUESTION_OPENED)
+				.runDate(KST_TODAY)
+				.status(status)
+				.lastCompletedMemberId(lastCompletedMemberId)
+				.resumeCount(resumeCount)
+				.startedAt(NOW.minusHours(1))
+				.heartbeatAt(heartbeatAt)
+				.build();
 	}
 
 	/** 속도·재시도 설정은 기본값(8000/s, 60초, 3회, 1000ms, 60초). */

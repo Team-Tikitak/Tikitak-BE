@@ -2,9 +2,11 @@ package kusitms.spin.tikitak.global.config;
 
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import kusitms.spin.tikitak.global.time.KstDateProvider;
 import kusitms.spin.tikitak.repository.notification.MemberDeviceTokenRepository;
 import kusitms.spin.tikitak.repository.team.TeamMemberRepository;
 import kusitms.spin.tikitak.service.notification.DailyQuestionOpenedNotificationBatchService;
+import kusitms.spin.tikitak.service.notification.NotificationBatchRunService;
 import kusitms.spin.tikitak.service.notification.NotificationService;
 import kusitms.spin.tikitak.support.UnitTest;
 import org.junit.jupiter.api.DisplayName;
@@ -18,6 +20,7 @@ import org.springframework.core.io.FileSystemResource;
 import org.springframework.scheduling.annotation.EnableScheduling;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.scheduling.config.CronTask;
+import org.springframework.scheduling.config.FixedDelayTask;
 import org.springframework.scheduling.config.ScheduledTask;
 import org.springframework.scheduling.config.ScheduledTaskHolder;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -45,6 +48,8 @@ class DailyQuestionOpenedNotificationPropertiesTest extends UnitTest {
 			.withBean(TeamMemberRepository.class, () -> mock(TeamMemberRepository.class))
 			.withBean(MemberDeviceTokenRepository.class, () -> mock(MemberDeviceTokenRepository.class))
 			.withBean(NotificationService.class, () -> mock(NotificationService.class))
+			.withBean(NotificationBatchRunService.class, () -> mock(NotificationBatchRunService.class))
+			.withBean(KstDateProvider.class)
 			.withBean(MeterRegistry.class, SimpleMeterRegistry::new)
 			.withBean(DailyQuestionOpenedNotificationBatchService.class);
 
@@ -343,14 +348,20 @@ class DailyQuestionOpenedNotificationPropertiesTest extends UnitTest {
 	}
 
 	@Test
-	@DisplayName("cron이 -이면 배치가 스케줄에 등록되지 않는다")
+	@DisplayName("cron이 -이면 정시 배치는 스케줄에 등록되지 않고, 재개 스케줄러(fixedDelay)만 남는다")
 	void doesNotRegisterTaskWhenCronIsDisabled() {
 		schedulingRunner
 				.withPropertyValues("notification.daily-question-opened.cron=-")
 				.run(context -> {
 					assertThat(context).hasNotFailed();
 
-					assertThat(context.getBean(ScheduledTaskHolder.class).getScheduledTasks()).isEmpty();
+					List<ScheduledTask> tasks = context.getBean(ScheduledTaskHolder.class).getScheduledTasks().stream()
+							.toList();
+					assertThat(cronExpressions(context.getBean(ScheduledTaskHolder.class))).isEmpty();
+					// 재개 스케줄러는 cron 설정과 상관없이 등록된다(오늘 행이 없으면 아무것도 하지 않음, #241).
+					assertThat(tasks).singleElement()
+							.extracting(ScheduledTask::getTask)
+							.isInstanceOf(FixedDelayTask.class);
 				});
 	}
 
