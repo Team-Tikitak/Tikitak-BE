@@ -939,7 +939,7 @@ bash loadtest/scripts/measure-lock.sh bash -c '
 
 ### 11. 대량 알림 배치 측정 (#215)
 
-오늘의 질문 공개 알림 배치(`DailyQuestionOpenedNotificationBatchService`)를 받는 사람 1만·10만 규모로 돌려 처리 시간과 병목을 잰다(100만은 선형 추정, 결과는 [results/2026-11-25-bulk-notification-baseline.md](results/2026-11-25-bulk-notification-baseline.md)).
+오늘의 질문 공개 알림 배치(`DailyQuestionOpenedNotificationBatchService`)를 받는 사람 1만·10만 규모로 돌려 처리 시간과 병목을 잰다(#215 베이스라인에서 100만은 선형 추정이었다. 결과는 [results/2026-11-25-bulk-notification-baseline.md](results/2026-11-25-bulk-notification-baseline.md)). #240부터 100만도 실측한다([results/2026-12-01-question-notification-parallel.md](results/2026-12-01-question-notification-parallel.md)). 10만 실측을 선형으로 늘린 100만 값은 실측보다 2배 넘게 컸다(#239 코드: 추정 약 76.0초, 실측 36.5초. 그 문서 5절).
 앱은 `dev,loadtest` 프로필로 띄운다. 이 프로필에서는 실제 FCM 대신 가짜 발송기(`LoadTestPushSender`)가 지연·실패를 흉내 내고, 기동 직후 `LoadTestDailyQuestionOpenedRunner`가 배치를 한 번 실행한다(`loadtest.daily-question-opened.run-on-startup=true`일 때만).
 결과 문서는 `results/` 아래에 따로 쓴다.
 
@@ -992,7 +992,7 @@ time docker compose -f loadtest/docker-compose.yml exec -T postgres \
 |---|---|---|
 | 1만 | 2,340 | 실측: 회원 10,024명, 받는 사람 10,024명 (2026-11-25, 11-5) |
 | 10만 | 23,340 | 1만 실측의 팀당 회원 수(10,024 ÷ 2,343팀 ≈ 4.28)에 비례해 정했다. 실측: 받는 사람 100,243명 (2026-11-25, `20261125-154900-batch-baseline-100k-0ms-summary.txt`의 `recipientCount`) |
-| 100만 | 233,400 | **추정**: 같은 비례. `team_id` ≥ 100000이면 `00_common.sql`의 팀 이름(`lpad(team_id, 5)`)이 잘려 겹친다(unique 없음, 측정 영향 없음으로 추정, 미확인). 시드 시간·디스크 용량 미확인 |
+| 100만 | 233,400 | 같은 비례로 정했다. 실측: 받는 사람 1,002,945명, 토큰 있는 사람 902,816명, 토큰 1,053,803개 (2026-12-01, `20261201-092255-reseed-1m.log`, `20261201-092827-batch-par-1m-0ms-p1-summary.txt`). `00_common.sql` 3분 7초, `40_bulk_notification.sql` 1분 12초, 재시드 전체 약 5분 13초, DB 752MB·`pgdata` 볼륨 2.154GB(11-5). `team_id` ≥ 100000이면 `00_common.sql`의 팀 이름(`lpad(team_id, 5)`)이 잘려 겹친다(unique 없음). 배치 측정에는 영향이 없었다(재시드 무결성 0, 배치 쿼리가 팀 이름을 쓰지 않음, 받는 사람 수 일치). 겹친 행 수는 미확인 |
 
 `40_bulk_notification.sql`이 하는 일:
 
@@ -1008,6 +1008,7 @@ time docker compose -f loadtest/docker-compose.yml exec -T postgres \
 bash loadtest/scripts/run-batch-measure.sh --delay-ms 0  --label 10k-0ms
 bash loadtest/scripts/run-batch-measure.sh --delay-ms 50 --label 10k-50ms
 bash loadtest/scripts/run-batch-measure.sh --delay-ms 0 --failure-rate 0.01 --invalid-token-rate 0.005 --seed 7 --label 10k-0ms-fail
+bash loadtest/scripts/run-batch-measure.sh --delay-ms 0 --parallelism 4 --label 100k-0ms-p4   # 청크 4개를 동시에 처리(#240)
 bash loadtest/scripts/run-batch-measure.sh --help
 ```
 
@@ -1017,17 +1018,17 @@ bash loadtest/scripts/run-batch-measure.sh --help
 2. `40_bulk_notification.sql` 실행(토큰·알림 초기화)
 3. `pg_stat_statements` reset
 4. Hikari 샘플러(1초)와 JVM 샘플러(`JVM_INTERVAL`, 기본 5초) 시작. 주소는 `.env`의 `MANAGEMENT_SERVER_PORT`
-5. `.env`를 읽고 `SPRING_PROFILES_ACTIVE=dev,loadtest`, `LOADTEST_DAILY_QUESTION_OPENED_RUN_ON_STARTUP=true`, `DAILY_QUESTION_OPENED_NOTIFICATION_CRON=-`(스케줄 끔), `LOADTEST_PUSH_*`를 덮어써 jar를 백그라운드로 기동
+5. `.env`를 읽고 `SPRING_PROFILES_ACTIVE=dev,loadtest`, `LOADTEST_DAILY_QUESTION_OPENED_RUN_ON_STARTUP=true`, `DAILY_QUESTION_OPENED_NOTIFICATION_CRON=-`(스케줄 끔), `LOADTEST_PUSH_*`, (값이 있으면) `DAILY_QUESTION_OPENED_NOTIFICATION_PARALLELISM`을 덮어써 jar를 백그라운드로 기동
 6. 앱 로그에 `Load test daily question opened batch run finished.`가 나올 때까지 기다린다(`BATCH_TIMEOUT`, 기본 21600초). 기동 실패·Runner 미실행·시간 초과면 실패로 끝낸다
 7. `/actuator/prometheus` 스냅샷 저장 → 샘플러 종료 → `pg_stat_statements` 덤프 → 앱 종료
 
-가짜 발송기 값은 인자 > 셸 env(`LOADTEST_PUSH_DELAY_MS` 등) > `loadtest/.env` > 기본값(0) 순으로 정한다. 지연은 `send()` 호출(발송) 1회당 한 번이고 토큰 수와 관계없다. #239부터 배치는 토큰 최대 500개 묶음마다 `send()`를 1회 부르므로, 지연 횟수는 회원 수가 아니라 묶음 수(`notification_batch_push_calls_total`)다. 가짜 발송기는 토큰이 500개를 넘으면 쉬기 전에 `IllegalArgumentException`을 던진다(실제 SDK `sendEach`와 같다). 종료 코드는 0(배치 종료 확인), 1(실패. 배치는 끝났지만 Prometheus 스냅샷에 `notification_batch_` 지표가 3회 시도 뒤에도 없으면 `snapshot-failed`), 2(사전 확인 실패)이고, 어느 경우든 샘플러와 앱은 끈다. 스크립트는 스스로 `measure-lock.sh`(10-4) 안에서 다시 실행되므로 따로 감싸지 않아도 된다(`--help`는 잠금 없이 본다).
+가짜 발송기 값은 인자 > 셸 env(`LOADTEST_PUSH_DELAY_MS` 등) > `loadtest/.env` > 기본값(0) 순으로 정한다. 지연은 `send()` 호출(발송) 1회당 한 번이고 토큰 수와 관계없다. #239부터 배치는 토큰 최대 500개 묶음마다 `send()`를 1회 부르므로, 지연 횟수는 회원 수가 아니라 묶음 수(`notification_batch_push_calls_total`)다. 가짜 발송기는 토큰이 500개를 넘으면 쉬기 전에 `IllegalArgumentException`을 던진다(실제 SDK `sendEach`와 같다). 배치 병렬도(#240, 동시에 처리하는 청크 수)는 `--parallelism N`(1 이상 정수) > 셸 env `DAILY_QUESTION_OPENED_NOTIFICATION_PARALLELISM` > `loadtest/.env` 순으로 정하고, 셋 다 없으면 넘기지 않아 앱 기본값 1(운영 기본)로 돈다. 잘못된 값(0, 음수, 정수가 아님)은 1번 확인보다 먼저 종료 코드 2로 멈춘다. `-summary.txt`의 `parallelism_requested`는 스크립트가 넘긴 값, `parallelism_applied`는 배치 started 로그의 `parallelism=` 값(실제 적용 값)이다. 종료 코드는 0(배치 종료 확인), 1(실패. 배치는 끝났지만 Prometheus 스냅샷에 `notification_batch_` 지표가 3회 시도 뒤에도 없으면 `snapshot-failed`), 2(사전 확인 실패)이고, 어느 경우든 샘플러와 앱은 끈다. 스크립트는 스스로 `measure-lock.sh`(10-4) 안에서 다시 실행되므로 따로 감싸지 않아도 된다(`--help`는 잠금 없이 본다).
 
 결과 파일은 `loadtest/results/raw/<RUN_ID>-batch[-<label>]-*`로 남는다.
 
 | 파일 | 내용 |
 |---|---|
-| `-summary.txt` | 조건(지연·실패율·무효율·seed, 프로필, 풀 크기, 다른 컨테이너), 시드 결과(회원·토큰 수, 예상 받는 사람 수), 배치 로그의 `recipientCount`·`successCount`·`failureCount`·`elapsedMs`와 초당 처리 수, Prometheus 스냅샷 요약(배치·받는 사람 조회·발송 루프 시간, 회원 단위 success/failure, 발송 호출 수 `batch_push_calls`, 가짜 발송기 토큰별 결과), 샘플러 최대값 |
+| `-summary.txt` | 조건(지연·실패율·무효율·seed, 프로필, 풀 크기, 다른 컨테이너), 시드 결과(회원·토큰 수, 예상 받는 사람 수), 배치 로그의 `recipientCount`·`successCount`·`failureCount`·`elapsedMs`와 초당 처리 수, 요청·적용 병렬도, Prometheus 스냅샷 요약(배치·키셋 회원 페이지 조회(sum·count)·토큰 조회·발송 루프 시간, 회원 단위 success/failure, 발송 호출 수 `batch_push_calls`, 가짜 발송기 토큰별 결과), 샘플러 최대값 |
 | `-app.log` | 앱 로그 전체. 배치 시작(`batch started. recipientCount=`)·종료(`batch completed. ... elapsedMs=`) 줄 |
 | `-seed.log` | `40_bulk_notification.sql` 출력(확인 쿼리 포함) |
 | `-prometheus.txt` / `-prometheus-batch.txt` | 배치 종료 직후 `/actuator/prometheus` 전체 / `notification_batch_*`, `loadtest_push_results_*`, `hikaricp_*`, `process_cpu_usage`, `jvm_memory_used_bytes`만 |
@@ -1038,7 +1039,16 @@ bash loadtest/scripts/run-batch-measure.sh --help
 
 #### 11-4. 결과를 읽을 때
 
-- 전체 소요는 `elapsedMs`(배치 메서드 안: 받는 사람 조회 + 발송 루프)다. 단계별로는 `-summary.txt`의 `recipient_query_duration_seconds_sum`(받는 사람 조회)과 `send_duration_seconds_sum`(발송 루프)을 본다. 매 회차 새 JVM이라 JIT 웜업 전 구간이 포함된다.
+- 전체 소요는 `elapsedMs`(배치 메서드 안: 받는 사람 조회 + 발송 루프)다. 매 회차 새 JVM이라 JIT 웜업 전 구간이 포함된다.
+- 단계별 시간은 `-summary.txt`의 아래 값을 본다. **#240부터 `recipient_query`의 의미가 바뀌었다.** #239까지의 결과와 비교할 때는 `member_page` + `recipient_query`를 이전 `recipient_query`에 대응시킨다(병렬도 1이어도 두 조회가 다른 스레드에서 돌아 겹치므로 합이 정확히 같은 구간은 아니다).
+
+  | 요약 키 (Prometheus 지표) | #239까지 | #240부터 | 스레드 |
+  |---|---|---|---|
+  | `member_page_duration_seconds_sum`·`_count` (`notification_batch_member_page_duration_seconds`) | 없음 | 키셋 회원 페이지 조회 1회. count = 성공한 조회 횟수(마지막 페이지가 꽉 차서 빈 페이지를 한 번 더 조회하면 그것도 포함) | 배치 스레드(순차) |
+  | `recipient_query_duration_seconds_sum` (`notification_batch_recipient_query_duration_seconds`) | 키셋 + 토큰 조회 | 청크별 토큰 IN 조회만 | 작업 스레드 |
+  | `send_duration_seconds_sum` (`notification_batch_send_duration_seconds`) | 청크 하나의 발송 루프 | 같음 | 작업 스레드 |
+
+- 병렬도 2 이상이면 작업 스레드 타이머(`recipient_query`, `send`)의 sum은 여러 스레드의 시간을 더한 값이라 `elapsedMs`(벽시계)를 넘을 수 있다. 비율로 볼 때는 `member_page` sum ÷ `elapsedMs`(키셋이 하한인지)처럼 배치 스레드 타이머를 쓴다.
 - `notification.batch.sends`는 회원 단위이고 토큰별 `FAILED`도 success로 센다. 토큰별 결과는 `loadtest_push_results_total{status=...}`로 본다.
 - `notification.batch.push.calls`(Prometheus `notification_batch_push_calls_total{type}`, `-summary.txt`의 `batch_push_calls`)는 `PushSender.send` 호출 수다(#239). 청크(회원 1,000명) 안에서 회원 순서대로 토큰을 모아 500개 이하 묶음마다 1씩 오르고, 발송이 예외로 끝나도 센다. 토큰이 없는 회원은 묶음에 넣지 않으므로, 청크에 토큰 있는 회원이 없으면 그 청크는 호출하지 않는다. 가짜 발송기 지연은 이 수만큼 걸린다(지연 합계 ≈ `batch_push_calls` × `--delay-ms`). 이 PC(Windows)에서는 호출당 지연이 설정보다 약 20% 길게 나왔다(50ms 설정에 약 60ms, `results/2026-11-30-push-bundle-send.md` 5절).
 - 회원당 쿼리 수: `-pgss.csv`의 `calls` ÷ `recipientCount`.
@@ -1069,3 +1079,20 @@ bash loadtest/scripts/run-batch-measure.sh --help
 `--failure-rate 0.6 --invalid-token-rate 0.6`(합 > 1)으로는 앱이 `LoadTestProperties` 검증으로 기동에 실패하고, 스크립트가 `app-failed`·종료 코드 1로 끝나며 샘플러를 정리하는 것을 확인했다. 이 회차의 원시 파일은 지웠다(RUN_ID 기록 없음, 콘솔 출력으로만 확인).
 
 `.env`에서 `LOADTEST_PROJECT` 줄을 지운 상태(이름이 기본값 `tikitak-loadtest`로 풀림)로 실행하면, 스크립트가 `<프로젝트>-postgres` 컨테이너의 `com.docker.compose.project.working_dir` 라벨이 이 폴더의 `loadtest`가 아니라는 이유로 종료 코드 2로 멈추고 아무 SQL도 실행하지 않는 것을 확인했다(2026-11-25, #217 폴더 컨테이너가 떠 있는 상태. `.env`는 백업 후 되돌림).
+
+**2026-12-01, 100만 규모 준비** (`normal_teams=233400`, 00·40 모두 기본 seed, #240. 원시 로그 `results/raw/20261201-092255-reseed-1m.log`)
+
+11-2 절차를 그대로 스크립트로 만들어 실행했다(저장소 밖 `reseed.sh`: `config` name·postgres `working_dir` 라벨 확인 → `down` → `pgdata` 볼륨만 삭제 → `up -d --wait` → jar로 Flyway 적용 후 종료 → 00 → 40 → 크기·건수 조회). 다른 작업 폴더 컨테이너는 없었다.
+
+| 항목 | 값 |
+|---|---|
+| 재시드 전체 | 09:22:55 → 09:28:08 (약 5분 13초) |
+| Flyway | `Successfully applied 26 migrations ... now at version v26`, 앱 `Started TikitakApplication in 24.955 seconds` |
+| `00_common.sql` | 3분 7초 (`time` real 3m7.492s). team 233,403, member 1,002,945. 무결성 4개 0 |
+| `40_bulk_notification.sql` | 1분 12초 (`time` real 1m12.389s). 측정 스크립트도 매 회차 실행한다(회차마다 `seed_seconds` 61~69초) |
+| 토큰 | 1,053,803 (알림 0) |
+| ACTIVE 회원의 토큰 수 분포 | 0개 100,129명(0.100), 1개 751,829명(0.750), 2개 150,987명(0.151) |
+| 플랫폼 | ANDROID 631,928(0.600), IOS 421,875(0.400) |
+| 무결성 | `fcm_token` 중복 0, 512자 초과 0, ACTIVE 아닌 회원의 토큰 0 (최대 길이 18) |
+| 배치와 같은 조건의 받는 사람 | 1,002,945명 (토큰 있는 사람 902,816명, 그 토큰 1,053,803개) |
+| 디스크 | DB(`pg_database_size`) 752MB. `pgdata` 볼륨(`docker system df -v`) 재시드 전 378.2MB(10만 측정 뒤) → 뒤 2.154GB |

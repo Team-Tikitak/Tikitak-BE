@@ -16,12 +16,17 @@
 #   bash loadtest/scripts/run-batch-measure.sh                               # 지연 0ms, 실패율 0
 #   bash loadtest/scripts/run-batch-measure.sh --delay-ms 50 --label 10k-50ms
 #   bash loadtest/scripts/run-batch-measure.sh --delay-ms 0 --failure-rate 0.01 --invalid-token-rate 0.005 --seed 7
+#   bash loadtest/scripts/run-batch-measure.sh --delay-ms 0 --parallelism 4 --label 100k-0ms-p4
 #
 # 가짜 발송기 설정(우선순위: 인자 > 셸 env > loadtest/.env > 기본값)
 #   --delay-ms N              / LOADTEST_PUSH_DELAY_MS            send() 호출(발송) 1회당 쉬는 ms. 토큰 수와 무관. 기본 0
 #   --failure-rate X          / LOADTEST_PUSH_FAILURE_RATE        토큰별 FAILED 비율 0~1. 기본 0
 #   --invalid-token-rate X    / LOADTEST_PUSH_INVALID_TOKEN_RATE  토큰별 INVALID_TOKEN 비율 0~1. 기본 0
 #   --seed N                  / LOADTEST_PUSH_SEED                토큰별 결과 해시 시드(정수). 기본 0
+# 배치 병렬도(#240. 우선순위: 인자 > 셸 env > loadtest/.env > 미설정)
+#   --parallelism N           / DAILY_QUESTION_OPENED_NOTIFICATION_PARALLELISM
+#                             동시에 처리하는 청크(회원 1,000명) 수. 1 이상 정수. 미설정이면 앱 기본값 1.
+#                             실제 적용 값은 -summary.txt의 parallelism_applied(배치 started 로그)로 확인한다
 # 그 밖의 env
 #   --label TEXT / RUN_LABEL   파일 이름에 붙일 이름(예: 10k-0ms). 영문·숫자·-·_ 만
 #   TOKEN_SEED                 40_bulk_notification.sql의 -v seed(-1.0~1.0). 없으면 SQL 기본값(0.215)
@@ -36,6 +41,7 @@
 #   LOADTEST_DAILY_QUESTION_OPENED_RUN_ON_STARTUP=true
 #   DAILY_QUESTION_OPENED_NOTIFICATION_CRON=-   (스케줄 실행을 끈다. 측정 중 자정 cron이 겹치지 않게)
 #   LOADTEST_PUSH_* (위 값)
+#   DAILY_QUESTION_OPENED_NOTIFICATION_PARALLELISM (--parallelism·셸 env·.env 중 값이 있을 때만)
 #
 # 종료 코드: 0 = 배치 종료 로그 확인, 1 = 실패(앱 기동 실패, 시간 초과 등), 2 = 사전 확인 실패.
 # 어느 경우든 샘플러와 앱은 끄고 끝낸다.
@@ -61,6 +67,7 @@ ARG_DELAY_MS=""
 ARG_FAILURE_RATE=""
 ARG_INVALID_TOKEN_RATE=""
 ARG_SEED=""
+ARG_PARALLELISM=""
 RUN_LABEL="${RUN_LABEL:-}"
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -68,6 +75,7 @@ while [ $# -gt 0 ]; do
 		--failure-rate) ARG_FAILURE_RATE="${2:?--failure-rate 값}"; shift 2 ;;
 		--invalid-token-rate) ARG_INVALID_TOKEN_RATE="${2:?--invalid-token-rate 값}"; shift 2 ;;
 		--seed) ARG_SEED="${2:?--seed 값}"; shift 2 ;;
+		--parallelism) ARG_PARALLELISM="${2:?--parallelism 값}"; shift 2 ;;
 		--label) RUN_LABEL="${2:?--label 값}"; shift 2 ;;
 		-h | --help) usage; exit 0 ;;
 		*) echo "알 수 없는 인자: $1 (--help 참고)" >&2; exit 2 ;;
@@ -97,6 +105,8 @@ PUSH_DELAY_MS="$(pick "$ARG_DELAY_MS" LOADTEST_PUSH_DELAY_MS 0)"
 PUSH_FAILURE_RATE="$(pick "$ARG_FAILURE_RATE" LOADTEST_PUSH_FAILURE_RATE 0)"
 PUSH_INVALID_TOKEN_RATE="$(pick "$ARG_INVALID_TOKEN_RATE" LOADTEST_PUSH_INVALID_TOKEN_RATE 0)"
 PUSH_SEED="$(pick "$ARG_SEED" LOADTEST_PUSH_SEED 0)"
+# 빈 값이면 앱에 넘기지 않는다(앱 기본 1)
+PARALLELISM="$(pick "$ARG_PARALLELISM" DAILY_QUESTION_OPENED_NOTIFICATION_PARALLELISM "")"
 BATCH_TIMEOUT="${BATCH_TIMEOUT:-21600}"
 POLL_INTERVAL="${POLL_INTERVAL:-2}"
 JVM_INTERVAL="${JVM_INTERVAL:-5}"
@@ -117,6 +127,10 @@ for v in "$PUSH_FAILURE_RATE" "$PUSH_INVALID_TOKEN_RATE"; do
 done
 if ! [[ "$PUSH_SEED" =~ ^-?[0-9]+$ ]]; then
 	echo "seed는 정수여야 한다: $PUSH_SEED" >&2
+	exit 2
+fi
+if [ -n "$PARALLELISM" ] && ! [[ "$PARALLELISM" =~ ^[1-9][0-9]*$ ]]; then
+	echo "parallelism은 1 이상의 정수여야 한다: $PARALLELISM" >&2
 	exit 2
 fi
 if [ -n "$RUN_LABEL" ] && ! [[ "$RUN_LABEL" =~ ^[A-Za-z0-9_-]+$ ]]; then
@@ -183,6 +197,7 @@ SUMMARY="$PREFIX-summary.txt"
 echo "== run $RUN_ID ($LABEL) =="
 echo "== project=$PROJECT management=$MANAGEMENT_URL jar=$JAR =="
 echo "== push: delayMs=$PUSH_DELAY_MS failureRate=$PUSH_FAILURE_RATE invalidTokenRate=$PUSH_INVALID_TOKEN_RATE seed=$PUSH_SEED =="
+echo "== batch: parallelism=${PARALLELISM:-(미설정, 앱 기본 1)} =="
 
 # 다른 작업 폴더 환경이 떠 있는지 기록한다(README 10-2: 측정은 번갈아 한다). 막지는 않는다.
 docker ps --format '{{.Names}}\t{{.Status}}' 2>/dev/null | tr -d '\r' > "$PREFIX-docker-ps.txt"
@@ -292,6 +307,9 @@ export LOADTEST_PUSH_DELAY_MS="$PUSH_DELAY_MS"
 export LOADTEST_PUSH_FAILURE_RATE="$PUSH_FAILURE_RATE"
 export LOADTEST_PUSH_INVALID_TOKEN_RATE="$PUSH_INVALID_TOKEN_RATE"
 export LOADTEST_PUSH_SEED="$PUSH_SEED"
+if [ -n "$PARALLELISM" ]; then
+	export DAILY_QUESTION_OPENED_NOTIFICATION_PARALLELISM="$PARALLELISM"
+fi
 APP_LOG="$PREFIX-app.log"
 APP_LAUNCHED_AT="$(date '+%Y-%m-%dT%H:%M:%S%z')"
 nohup java -Duser.timezone=Asia/Seoul -jar "$JAR" > "$APP_LOG" 2>&1 &
@@ -385,6 +403,7 @@ RECIPIENT_COUNT="${RECIPIENT_COUNT:-$(log_field recipientCount "$started_line")}
 SUCCESS_COUNT="$(log_field successCount "$completed_line")"
 FAILURE_COUNT="$(log_field failureCount "$completed_line")"
 ELAPSED_MS="$(log_field elapsedMs "$completed_line")"
+PARALLELISM_APPLIED="$(log_field parallelism "$started_line")"
 PER_SEC=""
 if [ -n "$RECIPIENT_COUNT" ] && [ -n "$ELAPSED_MS" ] && [ "$ELAPSED_MS" -gt 0 ]; then
 	PER_SEC="$(awk -v n="$RECIPIENT_COUNT" -v ms="$ELAPSED_MS" 'BEGIN { printf "%.1f", n * 1000 / ms }')"
@@ -410,6 +429,7 @@ RECIPIENT_ROWS="$(sed -n '/== 배치가 받는 사람 수/,/^(/p' "$PREFIX-seed.
 	echo "push_failure_rate=$PUSH_FAILURE_RATE"
 	echo "push_invalid_token_rate=$PUSH_INVALID_TOKEN_RATE"
 	echo "push_seed=$PUSH_SEED"
+	echo "parallelism_requested=${PARALLELISM:-(미설정, 앱 기본 1)}"
 	echo "token_seed=${TOKEN_SEED:-(40번 SQL 기본값)}"
 	echo "spring_profiles_active=$SPRING_PROFILES_ACTIVE"
 	echo "hikari_maximum_pool_size=${SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE:-(기본)}"
@@ -427,13 +447,18 @@ RECIPIENT_ROWS="$(sed -n '/== 배치가 받는 사람 수/,/^(/p' "$PREFIX-seed.
 	echo "successCount=$SUCCESS_COUNT"
 	echo "failureCount=$FAILURE_COUNT"
 	echo "elapsedMs=$ELAPSED_MS"
+	echo "parallelism_applied=${PARALLELISM_APPLIED:-(started 로그에 없음)}"
 	echo "recipients_per_sec=$PER_SEC"
 	echo "wait_seconds_from_launch=$WAIT_SECONDS"
 	echo "started_log=$started_line"
 	echo "completed_log=$completed_line"
 	echo
 	echo "[Prometheus 스냅샷(배치 종료 직후)]"
+	echo "# member_page = 키셋 회원 페이지 조회(배치 스레드, #240부터)."
+	echo "# recipient_query = 청크별 토큰 IN 조회만(#240부터. 이전에는 키셋 + 토큰 조회). recipient_query·send는 작업 스레드 합이라 병렬도 2 이상이면 elapsedMs를 넘을 수 있다."
 	echo "batch_duration_seconds_sum=$(prom_value '^notification_batch_duration_seconds_sum')"
+	echo "member_page_duration_seconds_sum=$(prom_value '^notification_batch_member_page_duration_seconds_sum')"
+	echo "member_page_duration_seconds_count=$(prom_value '^notification_batch_member_page_duration_seconds_count')"
 	echo "recipient_query_duration_seconds_sum=$(prom_value '^notification_batch_recipient_query_duration_seconds_sum')"
 	echo "send_duration_seconds_sum=$(prom_value '^notification_batch_send_duration_seconds_sum')"
 	echo "batch_sends_success=$(prom_value '^notification_batch_sends_total.*result="success"')"
