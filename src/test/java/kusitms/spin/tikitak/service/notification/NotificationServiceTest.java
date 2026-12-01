@@ -1,5 +1,9 @@
 package kusitms.spin.tikitak.service.notification;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import kusitms.spin.tikitak.domain.feed.entity.Feed;
 import kusitms.spin.tikitak.domain.feed.entity.FeedImage;
 import kusitms.spin.tikitak.domain.notification.dto.NotificationPayload;
@@ -17,6 +21,7 @@ import kusitms.spin.tikitak.service.media.ImagePreset;
 import kusitms.spin.tikitak.service.media.ImageUrlResolver;
 import kusitms.spin.tikitak.service.notification.NotificationPersistService.DeviceTokenTarget;
 import kusitms.spin.tikitak.service.notification.NotificationPersistService.SavedNotification;
+import kusitms.spin.tikitak.service.notification.NotificationService.PushOnlyResult;
 import kusitms.spin.tikitak.service.notification.NotificationService.PushTarget;
 import kusitms.spin.tikitak.service.notification.dto.NotificationResponseDTO;
 import kusitms.spin.tikitak.service.notification.push.PushMessage;
@@ -28,7 +33,9 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.mockito.Mock;
+import org.slf4j.LoggerFactory;
 
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
@@ -39,6 +46,7 @@ import static kusitms.spin.tikitak.support.fixture.TeamFixture.activeTeam;
 import static kusitms.spin.tikitak.support.fixture.TeamMemberFixture.activeMemberWithoutProfileImg;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -432,8 +440,9 @@ class NotificationServiceTest extends UnitTest {
 		NotificationService notificationService = notificationService();
 		when(pushSender.isAvailable()).thenReturn(true);
 
-		notificationService.sendPushOnly(List.of(), somePayload());
+		PushOnlyResult result = notificationService.sendPushOnly(List.of(), somePayload());
 
+		assertThat(result).isEqualTo(PushOnlyResult.empty());
 		verify(pushSender, never()).send(anyList(), any());
 		verify(notificationPersistService, never()).deleteDeviceTokens(anyList());
 	}
@@ -444,10 +453,149 @@ class NotificationServiceTest extends UnitTest {
 		NotificationService notificationService = notificationService();
 		when(pushSender.isAvailable()).thenReturn(false);
 
-		notificationService.sendPushOnly(List.of(new PushTarget(1L, 1L, "token-1")), somePayload());
+		PushOnlyResult result =
+				notificationService.sendPushOnly(List.of(new PushTarget(1L, 1L, "token-1")), somePayload());
 
+		assertThat(result).isEqualTo(PushOnlyResult.empty());
 		verify(pushSender, never()).send(anyList(), any());
 		verify(notificationPersistService, never()).deleteDeviceTokens(anyList());
+	}
+
+	@Test
+	@DisplayName("sendPushOnly는 RETRYABLE인 토큰만 입력 순서대로 돌려주고, 한도 초과 여부와 가장 긴 Retry-After를 함께 돌려준다")
+	void sendPushOnlyReturnsRetryableTargetsWithQuotaAndLongestRetryAfter() {
+		NotificationService notificationService = notificationService();
+		when(pushSender.isAvailable()).thenReturn(true);
+		PushTarget success = new PushTarget(1L, 11L, "t-success");
+		PushTarget quota30 = new PushTarget(1L, 12L, "t-quota-30");
+		PushTarget failed = new PushTarget(2L, 21L, "t-failed");
+		PushTarget unavailable = new PushTarget(2L, 22L, "t-unavailable");
+		PushTarget quota60 = new PushTarget(3L, 31L, "t-quota-60");
+		PushTarget invalid = new PushTarget(3L, 32L, "t-invalid");
+		when(pushSender.send(eq(List.of("t-success", "t-quota-30", "t-failed", "t-unavailable", "t-quota-60",
+				"t-invalid")), any()))
+				.thenReturn(List.of(
+						PushResult.success(),
+						PushResult.retryable("QUOTA_EXCEEDED", "quota", Duration.ofSeconds(30)),
+						PushResult.failed("INVALID_ARGUMENT", "invalid argument"),
+						PushResult.retryable("UNAVAILABLE", "unavailable", null),
+						PushResult.retryable("QUOTA_EXCEEDED", "quota", Duration.ofSeconds(60)),
+						PushResult.invalidToken("UNREGISTERED", "unregistered")
+				));
+
+		PushOnlyResult result = notificationService.sendPushOnly(
+				List.of(success, quota30, failed, unavailable, quota60, invalid), somePayload());
+
+		assertThat(result.retryTargets()).isEqualTo(List.of(quota30, unavailable, quota60));
+		assertThat(result).isEqualTo(
+				new PushOnlyResult(List.of(quota30, unavailable, quota60), true, Duration.ofSeconds(60)));
+		verify(notificationPersistService).deleteDeviceTokens(List.of(32L));
+	}
+
+	@Test
+	@DisplayName("sendPushOnly의 retryAfter는 429 결과만 보고, 5xx 결과의 Retry-After는 아무리 길어도 집계하지 않는다")
+	void sendPushOnlyIgnoresServerErrorRetryAfter() {
+		NotificationService notificationService = notificationService();
+		when(pushSender.isAvailable()).thenReturn(true);
+		PushTarget quota = new PushTarget(1L, 11L, "t-quota");
+		PushTarget unavailable = new PushTarget(2L, 21L, "t-unavailable");
+		when(pushSender.send(eq(List.of("t-quota", "t-unavailable")), any()))
+				.thenReturn(List.of(
+						PushResult.retryable("QUOTA_EXCEEDED", "quota", null),
+						PushResult.retryable("UNAVAILABLE", "unavailable", Duration.ofSeconds(120))
+				));
+
+		PushOnlyResult result = notificationService.sendPushOnly(List.of(quota, unavailable), somePayload());
+
+		assertThat(result).isEqualTo(new PushOnlyResult(List.of(quota, unavailable), true, null));
+	}
+
+	@Test
+	@DisplayName("sendPushOnly는 서버 오류 RETRYABLE만 있으면 한도 초과가 아니고, Retry-After가 없으면 null이다")
+	void sendPushOnlyReturnsServerErrorRetryTargetsWithoutQuota() {
+		NotificationService notificationService = notificationService();
+		when(pushSender.isAvailable()).thenReturn(true);
+		PushTarget unavailable = new PushTarget(1L, 11L, "t-1");
+		PushTarget internal = new PushTarget(2L, 21L, "t-2");
+		when(pushSender.send(eq(List.of("t-1", "t-2")), any()))
+				.thenReturn(List.of(
+						PushResult.retryable("UNAVAILABLE", "unavailable", null),
+						PushResult.retryable("INTERNAL", "internal", null)
+				));
+
+		PushOnlyResult result = notificationService.sendPushOnly(List.of(unavailable, internal), somePayload());
+
+		assertThat(result).isEqualTo(new PushOnlyResult(List.of(unavailable, internal), false, null));
+		verify(notificationPersistService, never()).deleteDeviceTokens(anyList());
+	}
+
+	@Test
+	@DisplayName("sendPushOnly는 호출 전체 RESOURCE_EXHAUSTED도 한도 초과로 보고, FAILED·SUCCESS만 있으면 재시도 대상이 없다")
+	void sendPushOnlyTreatsResourceExhaustedAsQuotaAndIgnoresFailed() {
+		NotificationService notificationService = notificationService();
+		when(pushSender.isAvailable()).thenReturn(true);
+		PushTarget first = new PushTarget(1L, 11L, "t-1");
+		PushTarget second = new PushTarget(2L, 21L, "t-2");
+		PushResult exhausted = PushResult.retryable("RESOURCE_EXHAUSTED", "quota", null);
+		when(pushSender.send(eq(List.of("t-1", "t-2")), any()))
+				.thenReturn(List.of(exhausted, exhausted))
+				.thenReturn(List.of(PushResult.failed("UNAVAILABLE", "old failed"), PushResult.success()));
+
+		PushOnlyResult quota = notificationService.sendPushOnly(List.of(first, second), somePayload());
+		PushOnlyResult noRetry = notificationService.sendPushOnly(List.of(first, second), somePayload());
+
+		assertThat(quota).isEqualTo(new PushOnlyResult(List.of(first, second), true, null));
+		assertThat(noRetry).isEqualTo(PushOnlyResult.empty());
+	}
+
+	@Test
+	@DisplayName("sendPushOnly는 결과 수가 토큰 수와 다르면 RETRYABLE 결과가 있어도 빈 결과를 돌려준다")
+	void sendPushOnlyReturnsEmptyWhenResultSizeMismatches() {
+		NotificationService notificationService = notificationService();
+		when(pushSender.isAvailable()).thenReturn(true);
+		when(pushSender.send(eq(List.of("t-1", "t-2")), any()))
+				.thenReturn(List.of(PushResult.retryable("QUOTA_EXCEEDED", "quota", Duration.ofSeconds(30))));
+
+		PushOnlyResult result = notificationService.sendPushOnly(
+				List.of(new PushTarget(1L, 11L, "t-1"), new PushTarget(2L, 21L, "t-2")), somePayload());
+
+		assertThat(result).isEqualTo(PushOnlyResult.empty());
+		verify(notificationPersistService, never()).deleteDeviceTokens(anyList());
+	}
+
+	@Test
+	@DisplayName("send(리스너 경로)는 RETRYABLE이면 FAILED와 같은 warn 로그만 남기고, 토큰을 지우거나 다시 보내지 않는다")
+	void sendLogsRetryableAsFailedWarnWithoutDeletingOrRetrying() {
+		NotificationService notificationService = notificationService();
+		NotificationPayload payload = somePayload();
+		givenSavedWithTokens(payload, new DeviceTokenTarget(1L, "token-1"), new DeviceTokenTarget(2L, "token-2"));
+		when(pushSender.send(anyList(), any()))
+				.thenReturn(List.of(
+						PushResult.retryable("QUOTA_EXCEEDED", "quota", Duration.ofSeconds(30)),
+						PushResult.failed("INVALID_ARGUMENT", "invalid argument")
+				));
+		Logger logger = (Logger)LoggerFactory.getLogger(NotificationService.class);
+		ListAppender<ILoggingEvent> appender = new ListAppender<>();
+		appender.start();
+		logger.addAppender(appender);
+		try {
+			notificationService.send(1L, payload);
+		} finally {
+			logger.detachAppender(appender);
+		}
+
+		verify(pushSender).send(anyList(), any());
+		verify(notificationPersistService, never()).deleteDeviceTokens(anyList());
+		assertThat(appender.list)
+				.extracting(ILoggingEvent::getLevel, ILoggingEvent::getFormattedMessage)
+				.containsExactly(
+						tuple(Level.WARN,
+								"FCM 알림 전송에 실패했습니다. memberId=1, deviceTokenId=1, errorCode=QUOTA_EXCEEDED, "
+										+ "errorMessage=quota"),
+						tuple(Level.WARN,
+								"FCM 알림 전송에 실패했습니다. memberId=1, deviceTokenId=2, errorCode=INVALID_ARGUMENT, "
+										+ "errorMessage=invalid argument")
+				);
 	}
 
 	@Test

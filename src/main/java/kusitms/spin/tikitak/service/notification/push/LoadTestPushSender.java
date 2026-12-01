@@ -10,11 +10,13 @@ import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Component;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * 로컬 부하 측정(#215) 전용 가짜 {@link PushSender}. 실제 FCM을 부르지 않고, 설정한 지연과 비율로 결과를 만든다.
@@ -24,8 +26,13 @@ import java.util.Map;
  *   <li>토큰이 {@link PushSender#MAX_TOKENS_PER_SEND}개를 넘으면 쉬기 전에 {@link IllegalArgumentException}을 던진다
  *   (FCM {@code sendEach}와 같음).</li>
  *   <li>토큰마다 (토큰 문자열 + seed) 해시로 [0, 1) 값을 만들어 {@code invalid-token-rate} 미만이면
- *   {@code INVALID_TOKEN}, {@code invalid-token-rate + failure-rate} 미만이면 {@code FAILED}, 나머지는 {@code SUCCESS}.
- *   같은 입력이면 항상 같은 결과다.</li>
+ *   {@code INVALID_TOKEN}, {@code invalid-token-rate + failure-rate} 미만이면 {@code FAILED}로 정한다.
+ *   이 둘은 토큰에 고정이라 같은 토큰이면 항상 같은 결과다.</li>
+ *   <li>나머지 토큰은 (토큰 문자열 + seed + 이 인스턴스의 {@link #send} 호출 순번) 해시로 다시 [0, 1) 값을 만들어,
+ *   전체 대비 {@code quota-exceeded-rate}만큼 한도 초과 {@code RETRYABLE}({@code QUOTA_EXCEEDED}, {@code retry-after-seconds}가
+ *   0보다 크면 그 Retry-After를 담음), {@code unavailable-rate}만큼 서버 오류 {@code RETRYABLE}({@code UNAVAILABLE}),
+ *   나머지는 {@code SUCCESS}로 정한다. 호출 순번이 섞이므로 같은 토큰을 다시 보내면 결과가 바뀔 수 있다(재시도가 성공할 수 있음).
+ *   두 비율이 0이면 호출 순번은 결과에 영향이 없다.</li>
  *   <li>결과는 입력과 크기·순서가 같다({@link PushSender#send} 규약).</li>
  * </ul>
  * docs/decisions/2026-11-24-push-sender-loadtest-selection.md
@@ -42,6 +49,9 @@ public class LoadTestPushSender implements PushSender {
 	static final String INVALID_TOKEN_ERROR_CODE = "LOADTEST_INVALID_TOKEN";
 	static final String FAILED_ERROR_CODE = "LOADTEST_FAILED";
 	static final String INTERRUPTED_ERROR_CODE = "LOADTEST_INTERRUPTED";
+	/** 배치가 한도 초과로 판단하도록 FCM 토큰별 오류 코드와 같은 값을 쓴다({@link PushResult#isQuotaExceeded()}). */
+	static final String QUOTA_EXCEEDED_ERROR_CODE = PushResult.QUOTA_EXCEEDED_ERROR_CODE;
+	static final String UNAVAILABLE_ERROR_CODE = "UNAVAILABLE";
 
 	private static final long FNV_OFFSET_BASIS = 0xcbf29ce484222325L;
 	private static final long FNV_PRIME = 0x100000001b3L;
@@ -50,6 +60,8 @@ public class LoadTestPushSender implements PushSender {
 
 	private final LoadTestProperties.Push properties;
 	private final Map<PushStatus, Counter> counters;
+	private final Duration retryAfter;
+	private final AtomicLong callSequence = new AtomicLong();
 
 	public LoadTestPushSender(LoadTestProperties properties, MeterRegistry meterRegistry) {
 		this.properties = properties.push();
@@ -59,9 +71,14 @@ public class LoadTestPushSender implements PushSender {
 					.tag(STATUS_TAG, status.name())
 					.register(meterRegistry));
 		}
-		log.info("Load test push sender enabled. delayMs={}, failureRate={}, invalidTokenRate={}, seed={}",
+		this.retryAfter = this.properties.retryAfterSeconds() > 0
+				? Duration.ofSeconds(this.properties.retryAfterSeconds())
+				: null;
+		log.info("Load test push sender enabled. delayMs={}, failureRate={}, invalidTokenRate={}, seed={}, "
+				+ "quotaExceededRate={}, unavailableRate={}, retryAfterSeconds={}",
 				this.properties.delayMs(), this.properties.failureRate(), this.properties.invalidTokenRate(),
-				this.properties.seed());
+				this.properties.seed(), this.properties.quotaExceededRate(), this.properties.unavailableRate(),
+				this.properties.retryAfterSeconds());
 	}
 
 	@Override
@@ -84,9 +101,10 @@ public class LoadTestPushSender implements PushSender {
 					PushResult.failed(INTERRUPTED_ERROR_CODE, "Load test push delay was interrupted."));
 		}
 
+		long sequence = callSequence.getAndIncrement();
 		List<PushResult> results = new ArrayList<>(tokens.size());
 		for (String token : tokens) {
-			PushResult result = resultOf(token);
+			PushResult result = resultOf(token, sequence);
 			counters.get(result.status()).increment();
 			results.add(result);
 		}
@@ -111,16 +129,42 @@ public class LoadTestPushSender implements PushSender {
 		}
 	}
 
-	private PushResult resultOf(String token) {
+	private PushResult resultOf(String token, long sequence) {
 		double value = unitValue(token, properties.seed());
 		double invalidTokenRate = properties.invalidTokenRate();
 		if (value < invalidTokenRate) {
 			return PushResult.invalidToken(INVALID_TOKEN_ERROR_CODE, "Simulated invalid token.");
 		}
-		if (value < invalidTokenRate + properties.failureRate()) {
+		double fixedRate = invalidTokenRate + properties.failureRate();
+		if (value < fixedRate) {
 			return PushResult.failed(FAILED_ERROR_CODE, "Simulated send failure.");
 		}
+		return retryableOrSuccess(token, sequence, 1.0 - fixedRate);
+	}
+
+	/**
+	 * 고정 결과가 아닌 토큰(전체의 {@code remaining})을 호출 순번이 섞인 해시로 나눈다.
+	 * [0, remaining)로 늘린 값을 비율과 비교하므로, 전체 대비 비율이 설정값과 같다.
+	 */
+	private PushResult retryableOrSuccess(String token, long sequence, double remaining) {
+		double quotaExceededRate = properties.quotaExceededRate();
+		double unavailableRate = properties.unavailableRate();
+		if (quotaExceededRate + unavailableRate <= 0.0 || remaining <= 0.0) {
+			return PushResult.success();
+		}
+		double value = unitValue(token, attemptSeed(properties.seed(), sequence)) * remaining;
+		if (value < quotaExceededRate) {
+			return PushResult.retryable(QUOTA_EXCEEDED_ERROR_CODE, "Simulated quota exceeded.", retryAfter);
+		}
+		if (value < quotaExceededRate + unavailableRate) {
+			return PushResult.retryable(UNAVAILABLE_ERROR_CODE, "Simulated server unavailable.", null);
+		}
 		return PushResult.success();
+	}
+
+	/** seed와 호출 순번을 섞어 시도마다 다른 시드를 만든다. 고정 결과용 시드({@code seed})와 겹치지 않게 순번에 1을 더한다. */
+	static long attemptSeed(long seed, long sequence) {
+		return mix64(seed + (sequence + 1) * GOLDEN_GAMMA);
 	}
 
 	/**

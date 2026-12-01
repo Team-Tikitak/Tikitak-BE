@@ -8,6 +8,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -41,7 +42,8 @@ class LoadTestPushSenderTest extends UnitTest {
 		LoadTestPushSender sender = sender(0, 0.5, 0.5, 0);
 
 		assertThat(sender.send(List.of(), MESSAGE)).isEmpty();
-		assertThat(count(PushStatus.SUCCESS) + count(PushStatus.FAILED) + count(PushStatus.INVALID_TOKEN)).isZero();
+		assertThat(count(PushStatus.SUCCESS) + count(PushStatus.FAILED) + count(PushStatus.INVALID_TOKEN)
+				+ count(PushStatus.RETRYABLE)).isZero();
 	}
 
 	@Test
@@ -131,6 +133,87 @@ class LoadTestPushSenderTest extends UnitTest {
 	}
 
 	@Test
+	@DisplayName("토큰 10,000개면 RETRYABLE(한도 초과·서버 오류)을 포함한 결과 비율이 설정 비율의 ±2%p 안이고, 카운터가 상태별 개수와 같다")
+	void retryableRatiosAreApproximatelyConfigured() {
+		int size = 10_000;
+		List<PushResult> results = sendInSlices(sender(0, 0.1, 0.1, 0, 0.2, 0.1, 5), seedTokens(size));
+
+		long invalid = countStatus(results, PushStatus.INVALID_TOKEN);
+		long failed = countStatus(results, PushStatus.FAILED);
+		long retryable = countStatus(results, PushStatus.RETRYABLE);
+		long success = countStatus(results, PushStatus.SUCCESS);
+		List<PushResult> quota = results.stream().filter(PushResult::isQuotaExceeded).toList();
+		List<PushResult> unavailable = results.stream()
+				.filter(r -> r.status() == PushStatus.RETRYABLE && !r.isQuotaExceeded())
+				.toList();
+
+		assertThat((double)invalid / size).isCloseTo(0.1, within(0.02));
+		assertThat((double)failed / size).isCloseTo(0.1, within(0.02));
+		assertThat((double)quota.size() / size).isCloseTo(0.2, within(0.02));
+		assertThat((double)unavailable.size() / size).isCloseTo(0.1, within(0.02));
+		assertThat((double)success / size).isCloseTo(0.5, within(0.02));
+		assertThat(quota).allSatisfy(r -> assertThat(r).isEqualTo(PushResult.retryable(
+				LoadTestPushSender.QUOTA_EXCEEDED_ERROR_CODE, "Simulated quota exceeded.", Duration.ofSeconds(5))));
+		assertThat(unavailable).allSatisfy(r -> assertThat(r).isEqualTo(PushResult.retryable(
+				LoadTestPushSender.UNAVAILABLE_ERROR_CODE, "Simulated server unavailable.", null)));
+
+		assertThat(count(PushStatus.RETRYABLE)).isEqualTo(retryable);
+		assertThat(retryable).isEqualTo(quota.size() + unavailable.size());
+		assertThat(count(PushStatus.SUCCESS)).isEqualTo(success);
+	}
+
+	@Test
+	@DisplayName("같은 토큰을 다시 보내면 RETRYABLE·SUCCESS는 시도마다 바뀌고, INVALID_TOKEN·FAILED는 그대로다")
+	void retryableResultsChangePerCallButFixedResultsStay() {
+		LoadTestPushSender sender = sender(0, 0.1, 0.1, 3, 0.3, 0.2, 0);
+		List<String> tokens = tokens(PushSender.MAX_TOKENS_PER_SEND);
+
+		List<PushResult> first = sender.send(tokens, MESSAGE);
+		List<PushResult> second = sender.send(tokens, MESSAGE);
+
+		int retryThenSuccess = 0;
+		int changed = 0;
+		for (int i = 0; i < tokens.size(); i++) {
+			PushStatus before = first.get(i).status();
+			PushStatus after = second.get(i).status();
+			if (before == PushStatus.INVALID_TOKEN || before == PushStatus.FAILED) {
+				assertThat(second.get(i)).isEqualTo(first.get(i));
+				continue;
+			}
+			assertThat(after).isIn(PushStatus.SUCCESS, PushStatus.RETRYABLE);
+			if (!first.get(i).equals(second.get(i))) {
+				changed++;
+			}
+			if (before == PushStatus.RETRYABLE && after == PushStatus.SUCCESS) {
+				retryThenSuccess++;
+			}
+		}
+		// 다시 보낸 RETRYABLE 토큰 중 일부는 성공해야 배치 재시도가 의미 있다
+		assertThat(retryThenSuccess).isPositive();
+		assertThat(changed).isPositive();
+	}
+
+	@Test
+	@DisplayName("retry-after-seconds가 0이면 한도 초과 결과에 Retry-After를 담지 않는다")
+	void quotaResultHasNoRetryAfterWhenSecondsIsZero() {
+		List<PushResult> results = sender(0, 0.0, 0.0, 0, 1.0, 0.0, 0).send(tokens(100), MESSAGE);
+
+		assertThat(results).containsOnly(PushResult.retryable(
+				LoadTestPushSender.QUOTA_EXCEEDED_ERROR_CODE, "Simulated quota exceeded.", null));
+		assertThat(results).allMatch(PushResult::isQuotaExceeded);
+	}
+
+	@Test
+	@DisplayName("unavailable-rate가 1이면 전부 서버 오류 RETRYABLE이고 한도 초과가 아니다")
+	void allUnavailableWhenUnavailableRateIsOne() {
+		List<PushResult> results = sender(0, 0.0, 0.0, 0, 0.0, 1.0, 5).send(tokens(100), MESSAGE);
+
+		assertThat(results).containsOnly(PushResult.retryable(
+				LoadTestPushSender.UNAVAILABLE_ERROR_CODE, "Simulated server unavailable.", null));
+		assertThat(results).noneMatch(PushResult::isQuotaExceeded);
+	}
+
+	@Test
 	@DisplayName("지연 중 인터럽트되면 전부 FAILED를 돌려주고 인터럽트 플래그를 복원한다")
 	void returnsAllFailedAndRestoresFlagWhenInterrupted() {
 		LoadTestPushSender sender = sender(60_000, 0.0, 0.0, 0);
@@ -188,9 +271,20 @@ class LoadTestPushSenderTest extends UnitTest {
 	}
 
 	private LoadTestPushSender sender(long delayMs, double failureRate, double invalidTokenRate, long seed) {
+		return sender(delayMs, failureRate, invalidTokenRate, seed, 0.0, 0.0, 0);
+	}
+
+	private LoadTestPushSender sender(long delayMs, double failureRate, double invalidTokenRate, long seed,
+			double quotaExceededRate, double unavailableRate, long retryAfterSeconds) {
 		LoadTestProperties properties = new LoadTestProperties(
-				new LoadTestProperties.Push(delayMs, failureRate, invalidTokenRate, seed), null);
+				new LoadTestProperties.Push(delayMs, failureRate, invalidTokenRate, seed, quotaExceededRate,
+						unavailableRate, retryAfterSeconds),
+				null);
 		return new LoadTestPushSender(properties, meterRegistry);
+	}
+
+	private static long countStatus(List<PushResult> results, PushStatus status) {
+		return results.stream().filter(r -> r.status() == status).count();
 	}
 
 	private double count(PushStatus status) {

@@ -27,6 +27,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -98,27 +99,44 @@ public class NotificationService {
 	 * 회원 상태를 다시 확인하지 않으므로, 호출하는 쪽이 활성 회원의 토큰만 넘긴다.
 	 * 목록을 {@link PushSender#MAX_TOKENS_PER_SEND}개 이하로 나누는 것은 호출하는 쪽 책임이다. 넘으면 발송기가 던지는 예외가 그대로 전파된다.
 	 * {@link #send}와 같은 이유로 NOT_SUPPORTED를 명시하고, 무효 토큰 삭제만 {@link NotificationPersistService}의 트랜잭션에서 한다.
+	 * 재시도는 하지 않고, {@link PushStatus#RETRYABLE}인 토큰을 결과로 돌려줘 호출하는 쪽이 정하게 한다.
+	 *
+	 * @return 다시 보낼 수 있는 토큰과 한도 초과 여부. 발송하지 않았거나 결과 수가 토큰 수와 다르면 {@link PushOnlyResult#empty()}
 	 */
 	@Transactional(propagation = Propagation.NOT_SUPPORTED)
-	public void sendPushOnly(List<PushTarget> targets, NotificationPayload payload) {
+	public PushOnlyResult sendPushOnly(List<PushTarget> targets, NotificationPayload payload) {
 		if (!pushSender.isAvailable()) {
 			log.warn("FCM이 설정되지 않아 알림을 전송하지 않습니다. targetCount={}, type={}", targets.size(), payload.getType());
-			return;
+			return PushOnlyResult.empty();
 		}
 		if (targets.isEmpty()) {
-			return;
+			return PushOnlyResult.empty();
 		}
 
 		PushMessage message = toPushMessage(payload, null);
 
 		List<PushResult> results = pushSender.send(fcmTokens(targets), message);
-		handleResults(targets, results);
+		return handleResults(targets, results);
 	}
 
 	/**
 	 * 푸시 발송 대상 토큰 하나. 여러 회원의 토큰을 한 번에 보낼 때 결과 로그에 회원 id를 남기려고 회원 id를 함께 둔다.
 	 */
 	public record PushTarget(Long memberId, Long deviceTokenId, String fcmToken) {
+	}
+
+	/**
+	 * {@link #sendPushOnly} 결과 중 호출하는 쪽이 재시도를 정하는 데 필요한 것.
+	 *
+	 * @param retryTargets  결과가 {@link PushStatus#RETRYABLE}인 토큰. 입력 순서를 지킨다
+	 * @param quotaExceeded 한도 초과(429) 결과가 하나라도 있으면 true
+	 * @param retryAfter    한도 초과(429) 결과의 Retry-After 중 가장 긴 값. 5xx 결과의 Retry-After는 보지 않는다. 하나도 없으면 null
+	 */
+	public record PushOnlyResult(List<PushTarget> retryTargets, boolean quotaExceeded, Duration retryAfter) {
+
+		public static PushOnlyResult empty() {
+			return new PushOnlyResult(List.of(), false, null);
+		}
 	}
 
 	private static List<String> fcmTokens(List<PushTarget> targets) {
@@ -284,28 +302,43 @@ public class NotificationService {
 
 	/**
 	 * 결과 수가 토큰 수와 다르면 결과와 토큰의 짝을 믿을 수 없으므로 결과를 처리하지 않고 토큰 삭제를 건너뛴 뒤 error 로그만 남기고 끝낸다(예외 없음. 배치는 이 묶음 회원을 success로 센다).
+	 * 이때 재시도 대상도 없는 것으로 본다.
+	 * {@link PushStatus#RETRYABLE}은 {@link PushStatus#FAILED}와 같은 warn 로그를 남기고, 재시도 대상으로 모아 돌려준다({@link #send}는 쓰지 않음).
 	 */
-	private void handleResults(List<PushTarget> targets, List<PushResult> results) {
+	private PushOnlyResult handleResults(List<PushTarget> targets, List<PushResult> results) {
 		if (results.size() != targets.size()) {
 			long memberCount = targets.stream().map(PushTarget::memberId).distinct().count();
 			log.error("푸시 발송 결과 수가 토큰 수와 달라 결과를 처리하지 않고 토큰 삭제를 건너뜁니다. "
 					+ "tokenCount={}, resultCount={}, memberCount={}", targets.size(), results.size(), memberCount);
-			return;
+			return PushOnlyResult.empty();
 		}
 		List<Long> invalidTokenIds = new ArrayList<>();
+		List<PushTarget> retryTargets = new ArrayList<>();
+		boolean quotaExceeded = false;
+		Duration retryAfter = null;
 		for (int i = 0; i < results.size(); i++) {
 			PushResult result = results.get(i);
 			PushTarget target = targets.get(i);
 			if (result.status() == PushStatus.INVALID_TOKEN) {
 				log.info("유효하지 않은 디바이스 토큰을 삭제합니다. deviceTokenId={}, errorCode={}", target.deviceTokenId(), result.errorCode());
 				invalidTokenIds.add(target.deviceTokenId());
-			} else if (result.status() == PushStatus.FAILED) {
+			} else if (result.status() == PushStatus.FAILED || result.status() == PushStatus.RETRYABLE) {
 				log.warn("FCM 알림 전송에 실패했습니다. memberId={}, deviceTokenId={}, errorCode={}, errorMessage={}",
 						target.memberId(), target.deviceTokenId(), result.errorCode(), result.errorMessage());
+			}
+			if (result.status() == PushStatus.RETRYABLE) {
+				retryTargets.add(target);
+				quotaExceeded |= result.isQuotaExceeded();
+				// Retry-After는 한도 초과(429) 결과만 본다. 5xx는 호출하는 쪽이 지수 백오프만 쓴다
+				if (result.isQuotaExceeded() && result.retryAfter() != null
+						&& (retryAfter == null || result.retryAfter().compareTo(retryAfter) > 0)) {
+					retryAfter = result.retryAfter();
+				}
 			}
 		}
 		if (!invalidTokenIds.isEmpty()) {
 			notificationPersistService.deleteDeviceTokens(invalidTokenIds);
 		}
+		return new PushOnlyResult(List.copyOf(retryTargets), quotaExceeded, retryAfter);
 	}
 }
