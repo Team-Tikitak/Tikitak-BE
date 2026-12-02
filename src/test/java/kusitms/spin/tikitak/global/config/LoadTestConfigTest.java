@@ -61,14 +61,15 @@ class LoadTestConfigTest extends UnitTest {
 	}
 
 	@Test
-	@DisplayName("loadtest 프로필에서 설정 키가 없으면 기본값(지연 0, 비율 0, seed 0, 기동 시 실행 안 함)으로 바인딩된다")
+	@DisplayName("loadtest 프로필에서 설정 키가 없으면 기본값(지연 0, 비율 0, seed 0, Retry-After 0, 기동 시 실행 안 함)으로 바인딩된다")
 	void bindsDefaultsWithLoadTestProfile() {
 		runner.withInitializer(context -> context.getEnvironment().setActiveProfiles("loadtest"))
 				.run(context -> {
 					assertThat(context).hasNotFailed();
 
 					LoadTestProperties properties = context.getBean(LoadTestProperties.class);
-					assertThat(properties.push()).isEqualTo(new LoadTestProperties.Push(0L, 0.0, 0.0, 0L));
+					assertThat(properties.push())
+							.isEqualTo(new LoadTestProperties.Push(0L, 0.0, 0.0, 0L, 0.0, 0.0, 0L));
 					assertThat(properties.dailyQuestionOpened().runOnStartup()).isFalse();
 				});
 	}
@@ -82,13 +83,17 @@ class LoadTestConfigTest extends UnitTest {
 						"loadtest.push.failure-rate=0.2",
 						"loadtest.push.invalid-token-rate=0.1",
 						"loadtest.push.seed=7",
+						"loadtest.push.quota-exceeded-rate=0.05",
+						"loadtest.push.unavailable-rate=0.03",
+						"loadtest.push.retry-after-seconds=5",
 						"loadtest.daily-question-opened.run-on-startup=true"
 				)
 				.run(context -> {
 					assertThat(context).hasNotFailed();
 
 					LoadTestProperties properties = context.getBean(LoadTestProperties.class);
-					assertThat(properties.push()).isEqualTo(new LoadTestProperties.Push(50L, 0.2, 0.1, 7L));
+					assertThat(properties.push())
+							.isEqualTo(new LoadTestProperties.Push(50L, 0.2, 0.1, 7L, 0.05, 0.03, 5L));
 					assertThat(properties.dailyQuestionOpened().runOnStartup()).isTrue();
 				});
 	}
@@ -117,6 +122,54 @@ class LoadTestConfigTest extends UnitTest {
 					assertThat(context.getStartupFailure()).rootCause()
 							.hasMessageContaining("must be <= 1");
 				});
+	}
+
+	@Test
+	@DisplayName("loadtest 프로필에서 네 비율(failure, invalid-token, quota-exceeded, unavailable)의 합이 1을 넘으면 기동이 실패한다")
+	void failsWhenRateSumWithRetryableRatesExceedsOne() {
+		runner.withInitializer(context -> context.getEnvironment().setActiveProfiles("loadtest"))
+				.withPropertyValues(
+						"loadtest.push.failure-rate=0.3",
+						"loadtest.push.invalid-token-rate=0.3",
+						"loadtest.push.quota-exceeded-rate=0.3",
+						"loadtest.push.unavailable-rate=0.2"
+				)
+				.run(context -> {
+					assertThat(context).hasFailed();
+					assertThat(context.getStartupFailure()).rootCause()
+							.hasMessageContaining("must be <= 1");
+				});
+	}
+
+	@Test
+	@DisplayName("loadtest 프로필에서 네 비율의 합이 정확히 1이면(부동소수 오차 포함) 기동한다")
+	void startsWhenRateSumIsExactlyOne() {
+		runner.withInitializer(context -> context.getEnvironment().setActiveProfiles("loadtest"))
+				.withPropertyValues(
+						// double로 더하면 1.0000000000000002가 되는 조합이다
+						"loadtest.push.failure-rate=0.2",
+						"loadtest.push.invalid-token-rate=0.4",
+						"loadtest.push.quota-exceeded-rate=0.3",
+						"loadtest.push.unavailable-rate=0.1"
+				)
+				.run(context -> assertThat(context).hasNotFailed());
+	}
+
+	@Test
+	@DisplayName("loadtest 프로필에서 quota-exceeded-rate·unavailable-rate가 0~1 밖이거나 retry-after-seconds가 음수면 기동이 실패한다")
+	void failsWhenRetryableSettingsAreInvalid() {
+		runner.withInitializer(context -> context.getEnvironment().setActiveProfiles("loadtest"))
+				.withPropertyValues("loadtest.push.quota-exceeded-rate=1.1")
+				.run(context -> assertThat(context.getStartupFailure()).rootCause()
+						.hasMessageContaining("loadtest.push.quota-exceeded-rate must be between 0 and 1"));
+		runner.withInitializer(context -> context.getEnvironment().setActiveProfiles("loadtest"))
+				.withPropertyValues("loadtest.push.unavailable-rate=-0.1")
+				.run(context -> assertThat(context.getStartupFailure()).rootCause()
+						.hasMessageContaining("loadtest.push.unavailable-rate must be between 0 and 1"));
+		runner.withInitializer(context -> context.getEnvironment().setActiveProfiles("loadtest"))
+				.withPropertyValues("loadtest.push.retry-after-seconds=-1")
+				.run(context -> assertThat(context.getStartupFailure()).rootCause()
+						.hasMessageContaining("loadtest.push.retry-after-seconds must be >= 0"));
 	}
 
 	@Test
