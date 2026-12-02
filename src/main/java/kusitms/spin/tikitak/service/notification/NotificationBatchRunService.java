@@ -31,13 +31,17 @@ import java.util.Optional;
  * {@code resume_count}가 그 값일 때만 쓴다. 다른 실행이 선점하면 resume_count가 올라가 0행이 된다.
  * <p>
  * 시각은 주입한 {@link Clock}(운영은 시스템 기본 zone)으로 만들고, DB {@code TIMESTAMP} 정밀도에 맞춰 마이크로초로 자른다.
- * heartbeat 비교 값이 DB에서 읽은 값과 같아지게 하기 위해서다. 10분 판정은 DB 시각이 아니라 앱 시계 기준이다.
+ * heartbeat 비교 값이 DB에서 읽은 값과 같아지게 하기 위해서다. 정체 판정({@link #STALE_RUNNING_AFTER})은 DB 시각이 아니라 앱 시계 기준이다.
  */
 @Service
 public class NotificationBatchRunService {
 
-	/** heartbeat가 이 시간보다 오래 갱신되지 않은 {@code RUNNING}은 멈춘 실행으로 보고 선점한다. */
-	public static final Duration STALE_RUNNING_AFTER = Duration.ofMinutes(10);
+	/**
+	 * heartbeat가 이 시간보다 오래 갱신되지 않은 {@code RUNNING}은 멈춘 실행으로 보고 선점한다.
+	 * 30분인 이유: 429 정지 상한 120초에서 청크 하나의 최악 대기가 묶음 3개 × 재시도 전 3회 + 앞 묶음 소진 뒤 2회 = 11회,
+	 * 약 1,320초(22분)라 살아 있는 실행을 선점하지 않게 그보다 길게 둔다(2026-12-01 사람 결정, 10분에서 바꿈).
+	 */
+	public static final Duration STALE_RUNNING_AFTER = Duration.ofMinutes(30);
 
 	/** {@code FAILED} 행을 이어 보내는 최대 횟수({@code resume_count} 기준). */
 	public static final int MAX_FAILED_RESUMES = 3;

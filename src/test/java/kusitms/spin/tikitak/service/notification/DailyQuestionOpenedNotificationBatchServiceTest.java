@@ -554,7 +554,9 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 		givenCount(2L);
 		givenPage(0L, 1, List.of(1L));
 		givenPage(1L, 1, List.of(2L));
-		givenPage(2L, 1, List.of());
+		// 첫 청크의 Error를 배치 스레드가 언제 보느냐에 따라 3번째 조회를 하거나(빈 페이지) 하지 않는다(제출 중단, #241 리뷰 반영).
+		lenient().when(teamMemberRepository.findDistinctMemberIdsWithActiveMembership(
+				MemberStatus.ACTIVE, TeamMemberStatus.ACTIVE, TeamStatus.ACTIVE, 2L, 1)).thenReturn(List.of());
 		givenTokens(List.of(1L), row(11L, 1L, "t-11"));
 		givenTokens(List.of(2L), row(21L, 2L, "t-21"));
 		Error chunkError = new Error("chunk task failed");
@@ -565,6 +567,8 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 		AtomicBoolean otherFinished = new AtomicBoolean();
 		willAnswer(invocation -> {
 			if (errorBundle.equals(invocation.getArgument(0))) {
+				// 다른 청크가 제출된 뒤에 실패해야 한다. 먼저 실패하면 배치가 다음 청크 제출을 멈춘다(#241 리뷰 반영).
+				awaitLatch(otherStarted);
 				errorThrown.countDown();
 				throw chunkError;
 			}
@@ -604,6 +608,125 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 		assertThat(sendCount("success")).isEqualTo(1.0);
 		assertThat(sendCount("failure")).isEqualTo(0.0);
 		assertThat(meterRegistry.find("notification.batch.duration").timer()).isNull();
+	}
+
+	@Test
+	@DisplayName("병렬(병렬도 2): 세마포어를 기다리는 동안 앞 청크에서 Error가 나면, 획득 뒤 확인해 이미 읽은 페이지를 제출하지 않고 다음 페이지도 읽지 않는다")
+	void stopsSubmittingAfterPermitWhenChunkErrorEscapes() {
+		givenPushAvailable();
+		givenCount(3L);
+		givenPage(0L, 1, List.of(1L));
+		givenTokens(List.of(1L), row(11L, 1L, "t-11"));
+		Error chunkError = new Error("chunk task failed");
+		// 첫 청크는 2번째 페이지 조회가 시작된 뒤에 실패한다(조회 전 확인에 걸리지 않게).
+		CountDownLatch secondPageStarted = new CountDownLatch(1);
+		willAnswer(invocation -> {
+			awaitLatch(secondPageStarted);
+			throw chunkError;
+		}).given(notificationService).sendPushOnly(eq(List.of(new PushTarget(1L, 11L, "t-11"))), any());
+		ThreadPoolExecutor pool = (ThreadPoolExecutor)pool(2);
+		// 2번째 페이지 조회가 첫 청크 작업이 끝날 때(Error 기록, 세마포어 반납)까지 돌아오지 않게 해, 다음 확인이 획득 뒤 확인이 되게 한다.
+		willAnswer(invocation -> {
+			secondPageStarted.countDown();
+			awaitCompletedTasks(pool, 1);
+			return List.of(2L);
+		}).given(teamMemberRepository).findDistinctMemberIdsWithActiveMembership(
+				MemberStatus.ACTIVE, TeamMemberStatus.ACTIVE, TeamStatus.ACTIVE, 1L, 1);
+
+		assertThatThrownBy(() -> batchService(1, 2, pool).sendDailyQuestionOpenedNotifications()).isSameAs(chunkError);
+
+		verify(teamMemberRepository, times(2)).findDistinctMemberIdsWithActiveMembership(
+				any(), any(), any(), anyLong(), anyInt());
+		verify(teamMemberRepository, never()).findDistinctMemberIdsWithActiveMembership(
+				any(), any(), any(), eq(2L), anyInt());
+		verify(deviceTokenRepository, never()).findTokenRowsByMemberIds(List.of(2L));
+		verify(notificationService, times(1)).sendPushOnly(anyList(), any());
+		assertThat(pool.getCompletedTaskCount()).isEqualTo(1L);
+		verify(batchRunRepository, never()).advanceCursor(any(), any(), anyInt(), anyLong(), any());
+		verify(batchRunRepository).finish(RUN_ID, NotificationBatchRunStatus.RUNNING, 0,
+				NotificationBatchRunStatus.FAILED, NOW, null);
+	}
+
+	@Test
+	@DisplayName("병렬도 2(동기 executor): 청크 작업에서 Error가 나면 다음 페이지를 읽기 전에 확인해 제출을 멈춘다")
+	void stopsReadingPagesWhenChunkErrorEscapes() {
+		givenPushAvailable();
+		givenCount(3L);
+		givenPage(0L, 1, List.of(1L));
+		givenTokens(List.of(1L), row(11L, 1L, "t-11"));
+		Error chunkError = new Error("chunk task failed");
+		given(notificationService.sendPushOnly(eq(List.of(new PushTarget(1L, 11L, "t-11"))), any()))
+				.willThrow(chunkError);
+
+		assertThatThrownBy(() -> batchService(1, 2, Runnable::run).sendDailyQuestionOpenedNotifications())
+				.isSameAs(chunkError);
+
+		verify(teamMemberRepository, times(1)).findDistinctMemberIdsWithActiveMembership(
+				any(), any(), any(), anyLong(), anyInt());
+		verify(notificationService, times(1)).sendPushOnly(anyList(), any());
+		verify(batchRunRepository).finish(RUN_ID, NotificationBatchRunStatus.RUNNING, 0,
+				NotificationBatchRunStatus.FAILED, NOW, null);
+	}
+
+	@Test
+	@DisplayName("병렬(병렬도 2): 세마포어를 기다리는 동안 앞 청크의 limiter 대기가 인터럽트되면, 획득 뒤 확인해 제출을 멈추고 예외 없이 FAILED로 끝낸다")
+	void stopsSubmittingAfterPermitWhenChunkIsInterrupted() throws InterruptedException {
+		givenPushAvailable();
+		givenCount(3L);
+		givenPage(0L, 1, List.of(1L));
+		givenTokens(List.of(1L), row(11L, 1L, "t-11"));
+		// 첫 청크는 2번째 페이지 조회가 시작된 뒤에 인터럽트된다(조회 전 확인에 걸리지 않게).
+		CountDownLatch secondPageStarted = new CountDownLatch(1);
+		willAnswer(invocation -> {
+			awaitLatch(secondPageStarted);
+			throw new InterruptedException("shutdown");
+		}).given(rateLimiter).acquire(1);
+		ThreadPoolExecutor pool = (ThreadPoolExecutor)pool(2);
+		willAnswer(invocation -> {
+			secondPageStarted.countDown();
+			awaitCompletedTasks(pool, 1);
+			return List.of(2L);
+		}).given(teamMemberRepository).findDistinctMemberIdsWithActiveMembership(
+				MemberStatus.ACTIVE, TeamMemberStatus.ACTIVE, TeamStatus.ACTIVE, 1L, 1);
+
+		assertThatCode(() -> batchService(1, 2, pool).sendDailyQuestionOpenedNotifications())
+				.doesNotThrowAnyException();
+
+		verify(teamMemberRepository, times(2)).findDistinctMemberIdsWithActiveMembership(
+				any(), any(), any(), anyLong(), anyInt());
+		verify(deviceTokenRepository, never()).findTokenRowsByMemberIds(List.of(2L));
+		verify(rateLimiter, times(1)).acquire(anyInt());
+		verify(notificationService, never()).sendPushOnly(any(), any());
+		assertThat(pool.getCompletedTaskCount()).isEqualTo(1L);
+		verify(batchRunRepository, never()).advanceCursor(any(), any(), anyInt(), anyLong(), any());
+		verify(batchRunRepository).finish(RUN_ID, NotificationBatchRunStatus.RUNNING, 0,
+				NotificationBatchRunStatus.FAILED, NOW, null);
+		assertThat(sendCount("failure")).isEqualTo(1.0);
+		assertThat(sendCount("success")).isEqualTo(0.0);
+	}
+
+	@Test
+	@DisplayName("병렬도 2(동기 executor): 청크의 limiter 대기가 인터럽트되면 다음 페이지를 읽기 전에 확인해 제출을 멈춘다")
+	void stopsReadingPagesWhenChunkIsInterrupted() throws InterruptedException {
+		givenPushAvailable();
+		givenCount(3L);
+		givenPage(0L, 1, List.of(1L));
+		givenTokens(List.of(1L), row(11L, 1L, "t-11"));
+		willThrow(new InterruptedException("shutdown")).given(rateLimiter).acquire(1);
+
+		try {
+			assertThatCode(() -> batchService(1, 2, Runnable::run).sendDailyQuestionOpenedNotifications())
+					.doesNotThrowAnyException();
+		} finally {
+			// 동기 executor라 이 테스트 스레드의 플래그다. 다른 테스트에 남지 않게 지운다.
+			Thread.interrupted();
+		}
+
+		verify(teamMemberRepository, times(1)).findDistinctMemberIdsWithActiveMembership(
+				any(), any(), any(), anyLong(), anyInt());
+		verify(notificationService, never()).sendPushOnly(any(), any());
+		verify(batchRunRepository).finish(RUN_ID, NotificationBatchRunStatus.RUNNING, 0,
+				NotificationBatchRunStatus.FAILED, NOW, null);
 	}
 
 	@Test
@@ -782,7 +905,7 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 				.willReturn(new PushOnlyResult(all, true, null))
 				.willReturn(PushOnlyResult.empty());
 
-		batchService(new DailyQuestionOpenedNotificationProperties(null, 1000, 1, null, null, null, null, 7),
+		batchService(new DailyQuestionOpenedNotificationProperties(null, 1000, 1, null, null, null, null, 7, null),
 				Runnable::run, notificationService).sendDailyQuestionOpenedNotifications();
 
 		verify(rateLimiter).pauseFor(Duration.ofSeconds(7));
@@ -831,12 +954,104 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 		List<PushTarget> all = List.of(new PushTarget(1L, 11L, "t-11"));
 		given(notificationService.sendPushOnly(eq(all), any())).willReturn(new PushOnlyResult(all, false, null));
 
-		batchService(new DailyQuestionOpenedNotificationProperties(null, 1000, 1, null, null, 1, 250, null),
+		batchService(new DailyQuestionOpenedNotificationProperties(null, 1000, 1, null, null, 1, 250, null, null),
 				Runnable::run, notificationService).sendDailyQuestionOpenedNotifications();
 
 		assertThat(backoffSleeps).containsExactly(Duration.ofMillis(250));
 		verify(notificationService, times(2)).sendPushOnly(eq(all), any());
 		assertThat(exhaustedCount()).isEqualTo(1.0);
+	}
+
+	@Test
+	@DisplayName("재시도를 다 썼을 때 마지막 결과가 429면 다시 보내지 않고 limiter만 Retry-After만큼 멈춘다")
+	void pausesLimiterWithoutResendingWhenRetriesExhaustOnQuotaExceeded() throws InterruptedException {
+		givenPushAvailable();
+		givenCount(1L);
+		givenPage(0L, 1000, List.of(1L));
+		givenTokens(List.of(1L), row(11L, 1L, "t-11"));
+		List<PushTarget> all = List.of(new PushTarget(1L, 11L, "t-11"));
+		given(notificationService.sendPushOnly(eq(all), any()))
+				.willReturn(new PushOnlyResult(all, true, Duration.ofSeconds(5)));
+
+		batchService(new DailyQuestionOpenedNotificationProperties(null, 1000, 1, null, null, 1, null, null, null),
+				Runnable::run, notificationService).sendDailyQuestionOpenedNotifications();
+
+		InOrder inOrder = inOrder(rateLimiter, notificationService);
+		inOrder.verify(rateLimiter).acquire(1);
+		inOrder.verify(notificationService).sendPushOnly(eq(all), any());
+		inOrder.verify(rateLimiter).pauseFor(Duration.ofSeconds(5));
+		inOrder.verify(rateLimiter).acquire(1);
+		inOrder.verify(notificationService).sendPushOnly(eq(all), any());
+		inOrder.verify(rateLimiter).pauseFor(Duration.ofSeconds(5));
+		verify(notificationService, times(2)).sendPushOnly(anyList(), any());
+		verifyNoMoreInteractions(rateLimiter);
+		assertThat(backoffSleeps).isEmpty();
+		assertThat(retryCount("quota")).isEqualTo(1.0);
+		assertThat(exhaustedCount()).isEqualTo(1.0);
+	}
+
+	@Test
+	@DisplayName("재시도를 다 썼을 때 마지막 결과가 5xx면 앞에서 429가 있었어도 끝에 limiter를 멈추지 않는다")
+	void doesNotPauseLimiterWhenRetriesExhaustOnServerError() throws InterruptedException {
+		givenPushAvailable();
+		givenCount(1L);
+		givenPage(0L, 1000, List.of(1L));
+		givenTokens(List.of(1L), row(11L, 1L, "t-11"));
+		List<PushTarget> all = List.of(new PushTarget(1L, 11L, "t-11"));
+		given(notificationService.sendPushOnly(eq(all), any()))
+				.willReturn(new PushOnlyResult(all, true, Duration.ofSeconds(5)))
+				.willReturn(new PushOnlyResult(all, false, null));
+
+		batchService(new DailyQuestionOpenedNotificationProperties(null, 1000, 1, null, null, 1, null, null, null),
+				Runnable::run, notificationService).sendDailyQuestionOpenedNotifications();
+
+		verify(rateLimiter, times(1)).pauseFor(any());
+		verify(notificationService, times(2)).sendPushOnly(anyList(), any());
+		assertThat(exhaustedCount()).isEqualTo(1.0);
+	}
+
+	@Test
+	@DisplayName("429 Retry-After가 상한(기본 120초)보다 길면 limiter 멈춤을 120초로 자른다")
+	void capsQuotaPauseAtDefaultMaxWait() throws InterruptedException {
+		givenPushAvailable();
+		givenCount(1L);
+		givenPage(0L, 1000, List.of(1L));
+		givenTokens(List.of(1L), row(11L, 1L, "t-11"));
+		List<PushTarget> all = List.of(new PushTarget(1L, 11L, "t-11"));
+		given(notificationService.sendPushOnly(eq(all), any()))
+				.willReturn(new PushOnlyResult(all, true, Duration.ofSeconds(3600)))
+				.willReturn(PushOnlyResult.empty());
+
+		batchService(1000).sendDailyQuestionOpenedNotifications();
+
+		verify(rateLimiter).pauseFor(Duration.ofSeconds(120));
+		verify(rateLimiter, times(1)).pauseFor(any());
+		verify(notificationService, times(2)).sendPushOnly(eq(all), any());
+	}
+
+	@Test
+	@DisplayName("quota-max-wait-seconds를 설정하면 Retry-After와 기본 대기 모두 그 값으로 자르고, 상한 이하면 그대로 쓴다")
+	void capsQuotaPauseAtConfiguredMaxWait() throws InterruptedException {
+		givenPushAvailable();
+		givenCount(1L);
+		givenPage(0L, 1000, List.of(1L));
+		givenTokens(List.of(1L), row(11L, 1L, "t-11"));
+		List<PushTarget> all = List.of(new PushTarget(1L, 11L, "t-11"));
+		given(notificationService.sendPushOnly(eq(all), any()))
+				.willReturn(new PushOnlyResult(all, true, Duration.ofSeconds(45)))
+				.willReturn(new PushOnlyResult(all, true, null))
+				.willReturn(new PushOnlyResult(all, true, Duration.ofSeconds(20)))
+				.willReturn(PushOnlyResult.empty());
+
+		// 기본 대기 300초, 상한 30초: 45초 → 30초, 기본 300초 → 30초, 20초는 그대로
+		batchService(new DailyQuestionOpenedNotificationProperties(null, 1000, 1, null, null, null, null, 300, 30),
+				Runnable::run, notificationService).sendDailyQuestionOpenedNotifications();
+
+		InOrder inOrder = inOrder(rateLimiter);
+		inOrder.verify(rateLimiter, times(2)).pauseFor(Duration.ofSeconds(30));
+		inOrder.verify(rateLimiter).pauseFor(Duration.ofSeconds(20));
+		verify(rateLimiter, times(3)).pauseFor(any());
+		verify(notificationService, times(4)).sendPushOnly(eq(all), any());
 	}
 
 	@Test
@@ -1001,7 +1216,7 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 		}).given(notificationService).sendPushOnly(eq(all), any());
 		// 속도 10/s, 램프업 1초: 5개는 0.5초. 3초 멈춘 뒤 5개는 다시 0.5초.
 		DailyQuestionOpenedNotificationProperties properties =
-				new DailyQuestionOpenedNotificationProperties(null, 1000, 1, 10, 1, null, null, null);
+				new DailyQuestionOpenedNotificationProperties(null, 1000, 1, 10, 1, null, null, null, null);
 		List<Duration> limiterSleeps = new ArrayList<>();
 
 		batchService(properties, Runnable::run, notificationService, (ratePerSecond, rampUpSeconds) ->
@@ -1072,10 +1287,10 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 	}
 
 	@Test
-	@DisplayName("선점(최근 RUNNING): heartbeat가 정확히 10분 전이면 아직 진행 중으로 보고 건너뛴다")
-	void skipsWhenRunningHeartbeatIsWithinTenMinutes() {
+	@DisplayName("선점(최근 RUNNING): heartbeat가 정확히 30분 전이면 아직 진행 중으로 보고 건너뛴다")
+	void skipsWhenRunningHeartbeatIsWithinThirtyMinutes() {
 		givenPushAvailable();
-		givenExistingRun(batchRun(NotificationBatchRunStatus.RUNNING, 500L, 0, NOW.minusMinutes(10)));
+		givenExistingRun(batchRun(NotificationBatchRunStatus.RUNNING, 500L, 0, NOW.minusMinutes(30)));
 
 		batchService(1000).sendDailyQuestionOpenedNotifications();
 
@@ -1083,10 +1298,10 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 	}
 
 	@Test
-	@DisplayName("선점(오래된 RUNNING): heartbeat가 10분 넘게 멈췄으면 읽은 상태·heartbeat 조건으로 선점하고 커서 다음 회원부터 이어 보낸다")
+	@DisplayName("선점(오래된 RUNNING): heartbeat가 30분 넘게 멈췄으면 읽은 상태·heartbeat 조건으로 선점하고 커서 다음 회원부터 이어 보낸다")
 	void resumesStaleRunningFromCursor() {
 		givenPushAvailable();
-		LocalDateTime staleHeartbeat = NOW.minusMinutes(10).minusNanos(1_000);
+		LocalDateTime staleHeartbeat = NOW.minusMinutes(30).minusNanos(1_000);
 		givenExistingRun(batchRun(NotificationBatchRunStatus.RUNNING, 500L, 0, staleHeartbeat));
 		given(batchRunRepository.claim(RUN_ID, NotificationBatchRunStatus.RUNNING, staleHeartbeat,
 				NotificationBatchRunStatus.RUNNING, NOW)).willReturn(1);
@@ -1176,7 +1391,7 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 	@DisplayName("재개 스케줄러: 오늘 행이 오래된 RUNNING이면 행을 넣지 않고 선점해 커서 다음 회원부터 이어 보낸다")
 	void resumeContinuesStaleRunningFromCursor() {
 		givenPushAvailable();
-		LocalDateTime staleHeartbeat = NOW.minusMinutes(30);
+		LocalDateTime staleHeartbeat = NOW.minusMinutes(31);
 		given(batchRunRepository.findByTypeAndRunDate(NotificationType.DAILY_QUESTION_OPENED, KST_TODAY))
 				.willReturn(Optional.of(batchRun(NotificationBatchRunStatus.RUNNING, 500L, 1, staleHeartbeat)));
 		given(batchRunRepository.claim(RUN_ID, NotificationBatchRunStatus.RUNNING, staleHeartbeat,
@@ -1273,7 +1488,6 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 		givenCount(2L);
 		givenPage(0L, 1, List.of(1L));
 		givenPage(1L, 1, List.of(2L));
-		givenPage(2L, 1, List.of());
 		givenTokens(List.of(1L), row(11L, 1L, "t-11"));
 		givenTokens(List.of(2L), row(21L, 2L, "t-21"));
 		Error chunkError = new Error("chunk task failed");
@@ -1367,17 +1581,14 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 	}
 
 	@Test
-	@DisplayName("첫 acquire가 인터럽트된 청크는 끝난 것으로 치지 않아 커서가 그 앞에서 멈추고, 배치는 예외 없이 끝나며 COMPLETED 대신 FAILED로 기록한다")
+	@DisplayName("첫 acquire가 인터럽트된 청크는 끝난 것으로 치지 않아 커서가 그 앞에서 멈추고, 다음 청크는 제출하지 않으며, 배치는 예외 없이 끝나고 COMPLETED 대신 FAILED로 기록한다")
 	void doesNotAdvanceCursorPastInterruptedChunkAndMarksFailed() throws InterruptedException {
 		givenPushAvailable();
 		givenCount(3L);
 		givenPage(0L, 1, List.of(1L));
 		givenPage(1L, 1, List.of(2L));
-		givenPage(2L, 1, List.of(3L));
-		givenPage(3L, 1, List.of());
 		givenTokens(List.of(1L), row(11L, 1L, "t-11"));
 		givenTokens(List.of(2L), row(21L, 2L, "t-21"));
-		givenTokens(List.of(3L), row(31L, 3L, "t-31"));
 		AtomicInteger acquires = new AtomicInteger();
 		willAnswer(invocation -> {
 			if (acquires.incrementAndGet() == 2) {
@@ -1396,15 +1607,18 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 
 		assertThat(interrupted).isTrue();
 		verify(notificationService, never()).sendPushOnly(eq(List.of(new PushTarget(2L, 21L, "t-21"))), any());
-		verify(notificationService).sendPushOnly(eq(List.of(new PushTarget(3L, 31L, "t-31"))), any());
+		// 인터럽트된 청크를 보면 새 청크 제출을 멈춘다(#241 리뷰 반영): 3번째 페이지를 읽지 않는다.
+		verify(teamMemberRepository, times(2)).findDistinctMemberIdsWithActiveMembership(
+				any(), any(), any(), anyLong(), anyInt());
+		verify(notificationService, times(1)).sendPushOnly(anyList(), any());
 		verify(batchRunRepository).advanceCursor(RUN_ID, NotificationBatchRunStatus.RUNNING, 0, 1L, NOW);
 		verify(batchRunRepository, times(1)).advanceCursor(any(), any(), anyInt(), anyLong(), any());
 		verify(batchRunRepository).finish(RUN_ID, NotificationBatchRunStatus.RUNNING, 0,
 				NotificationBatchRunStatus.FAILED, NOW, null);
 		verify(batchRunRepository, never()).finish(any(), any(), anyInt(), eq(NotificationBatchRunStatus.COMPLETED),
 				any(), any());
-		// 회원 집계는 커밋 2 그대로: 보내지 못한 묶음의 회원 2만 failure
-		assertThat(sendCount("success")).isEqualTo(2.0);
+		// 회원 집계는 커밋 2 그대로: 보내지 못한 묶음의 회원 2만 failure. 제출하지 않은 회원 3은 세지 않는다(재개 때 보냄).
+		assertThat(sendCount("success")).isEqualTo(1.0);
 		assertThat(sendCount("failure")).isEqualTo(1.0);
 		assertThat(timer("notification.batch.duration").count()).isEqualTo(1L);
 	}
@@ -1586,9 +1800,9 @@ class DailyQuestionOpenedNotificationBatchServiceTest extends UnitTest {
 				.build();
 	}
 
-	/** 속도·재시도 설정은 기본값(8000/s, 60초, 3회, 1000ms, 60초). */
+	/** 속도·재시도 설정은 기본값(8000/s, 60초, 3회, 1000ms, 60초, 상한 120초). */
 	private static DailyQuestionOpenedNotificationProperties properties(int chunkSize, int parallelism) {
-		return new DailyQuestionOpenedNotificationProperties(null, chunkSize, parallelism, null, null, null, null, null);
+		return new DailyQuestionOpenedNotificationProperties(null, chunkSize, parallelism, null, null, null, null, null, null);
 	}
 
 	/** 배치 경로에서 쓰지 않는 협력 객체는 mock으로 채운 실제 NotificationService. */

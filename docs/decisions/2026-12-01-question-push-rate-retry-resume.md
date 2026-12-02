@@ -20,25 +20,25 @@
 | 적용 범위 | 대량 배치만. 리스너 5곳(`NotificationEventListener`)의 개별 알림에는 적용하지 않음 | 리스너에도 적용: 개별 알림은 한 번에 몇 건이라 한도와 관계가 작고, 재시도 대기가 이벤트 스레드를 잡는다(계약 "하지 말 것") |
 | 버킷 허용량 누적(burst) | 쌓지 않는다. 쉬는 동안의 허용량은 버린다 | 500토큰 누적 허용: 병렬도 1의 손실(아래)을 줄이지만 지금 사용자 규모에서는 얻는 것이 없다(2026-12-01 사람 결정) |
 | 재시도 대상 | 실패한 토큰만 다시 보낸다. 토큰별 `QUOTA_EXCEEDED`·`UNAVAILABLE`·`INTERNAL`, 호출 전체 예외 중 `RESOURCE_EXHAUSTED`·`UNAVAILABLE`·`INTERNAL`. 최대 3회 | 묶음 전체 재전송: 이미 성공한 토큰에 중복 발송한다 |
-| 429 처리 | 버킷 전체를 Retry-After만큼 멈춘다(`pauseFor`, 늦은 쪽이 이김). 헤더가 없거나 정수 초가 아니면 60초(FCM 권고) | 그 작업 스레드만 쉬기: 다른 작업이 계속 보내 한도 초과가 이어진다(한도는 프로젝트 단위) |
+| 429 처리 | 버킷 전체를 Retry-After만큼 멈춘다(`pauseFor`, 늦은 쪽이 이김). 헤더가 없거나 정수 초가 아니면 60초(FCM 권고). 한 번의 정지는 `quota-max-wait-seconds`(기본 120초)로 자르고(warn 로그), 재시도를 다 썼을 때 마지막 결과가 429여도 다시 보내지 않고 정지만 건다(PR 리뷰 반영) | 그 작업 스레드만 쉬기: 다른 작업이 계속 보내 한도 초과가 이어진다(한도는 프로젝트 단위) |
 | 5xx 처리 | 그 작업 스레드에서 1→2→4초 지수 백오프(세마포어를 쥔 채) | 전역 정지: 5xx는 한도 문제가 아니라 일시 오류라 전체를 멈출 이유가 없다 |
 | Retry-After 사용 | 429 결과의 Retry-After 중 가장 긴 값만 쓴다. 5xx 결과에 붙은 값은 쓰지 않는다 | 5xx Retry-After도 반영: 5xx는 백오프만 쓰기로 했다(2026-12-01 사람 결정, 커밋 1 verifier 지적) |
 | 재시도 소진 | 토큰 수를 `push.retry.exhausted`로 세고 warn 로그만. 다음 날 재처리 없음 | 아웃박스로 저장해 다음 실행에서 재전송: 푸시 전용이고 다음 날이면 의미가 없다(계약 "하지 말 것") |
 | 재개 트리거 | `@Scheduled(initialDelay = 5분, fixedDelay = 5분)`가 오늘 행만 선점 규칙으로 재개. 오늘 행이 없으면 아무것도 안 함 | 다음 날 cron에 맡김: 그날 남은 회원은 안 보내진다. 놓친 날을 새로 시작: 자정 cron을 놓친 날 오후에 전원에게 보내게 된다 |
-| 대기 중 인터럽트 | 그 청크는 끝난 것으로 치지 않아 커서가 넘지 않고, 배치 끝에 `COMPLETED` 대신 예외 없이 `FAILED`(재개 대상) | `COMPLETED`로 끝내기: 인터럽트된 청크의 회원이 그날 영영 안 보내진다(2026-12-01 사람 결정, 커밋 3) |
-| 선점당한 이전 실행의 쓰기 | 선점 때 확정한 `resume_count`를 실행 토큰으로 커서·종료 UPDATE 조건에 넣는다. 0행이면 warn 로그 후 그 실행은 기록을 더 쓰지 않는다(발송은 계속) | 조건 없이 쓰기: 10분 판정으로 선점당한 느린 실행이 새 실행의 커서를 되돌리거나 상태를 덮어쓴다(2026-12-01 사람 결정, 커밋 3. 기각 이유는 이 기록에서 정리) |
+| 대기 중 인터럽트 | 그 청크는 끝난 것으로 치지 않아 커서가 넘지 않고, 배치 끝에 `COMPLETED` 대신 예외 없이 `FAILED`(재개 대상). 인터럽트나 작업 밖으로 빠져나온 예외를 보면 새 청크 제출을 멈추고 넘긴 청크만 기다린다(PR 리뷰 반영) | `COMPLETED`로 끝내기: 인터럽트된 청크의 회원이 그날 영영 안 보내진다(2026-12-01 사람 결정, 커밋 3) |
+| 선점당한 이전 실행의 쓰기 | 선점 때 확정한 `resume_count`를 실행 토큰으로 커서·종료 UPDATE 조건에 넣는다. 0행이면 warn 로그 후 그 실행은 기록을 더 쓰지 않는다(발송은 계속) | 조건 없이 쓰기: 정체 판정(30분)으로 선점당한 느린 실행이 새 실행의 커서를 되돌리거나 상태를 덮어쓴다(2026-12-01 사람 결정, 커밋 3. 기각 이유는 이 기록에서 정리) |
 | 운영 병렬도·판정 병렬도 | 운영 기본 1 유지. 실제 사용자가 100만 규모에 가까워지면 env(`DAILY_QUESTION_OPENED_NOTIFICATION_PARALLELISM`)로 **4**로 올린다. 목표 (2)는 병렬도 4로 판정한다(2026-12-01 사람 결정. 계약 승인 때는 병렬도 2로 판정하기로 했다가, 측정 뒤 바꿈) | 운영 기본 2·4: DB 커넥션을 더 쓴다(병렬도 N이면 최대 N+1개). 지금 실제 사용자는 100만에 크게 못 미친다. 병렬도 2로 판정: 버킷 빈 구간 손실(약 15초)로 하한 161.7초 + count 쿼리를 더하면 180초를 넘는다(측정 180.6·182.4초) |
 | SDK 실행기 | 크기를 바꾸지 않는다(100 스레드) | 키우기: 실제 FCM 왕복 시간을 모르고, 계약 "하지 말 것"이다. 상한은 리스크로 적는다 |
 
 ## 결정 (Decision)
-- **결과 구분(커밋 1)**: `PushStatus.RETRYABLE`, `PushResult.retryAfter`. `FcmPushSender`가 위 오류 코드를 `RETRYABLE`로 돌려주고 Retry-After는 `retry-after` 헤더의 정수 초만 읽는다. `NotificationService.sendPushOnly`는 `PushOnlyResult(retryTargets, quotaExceeded, retryAfter)`를 돌려준다. 리스너 경로(`send`)는 `RETRYABLE`을 `FAILED`와 같은 warn 로그로 처리한다.
+- **결과 구분(커밋 1)**: `PushStatus.RETRYABLE`, `PushResult.retryAfter`. `FcmPushSender`가 위 오류 코드를 `RETRYABLE`로 돌려주고 Retry-After는 `retry-after` 헤더의 정수 초만 읽는다. `NotificationService.sendPushOnly`는 `PushOnlyResult(retryTargets, quotaExceeded, retryAfter)`를 돌려준다. 리스너 경로(`send`)는 `RETRYABLE`을 `FAILED`와 같은 warn 로그로 처리한다. 토큰별 오류에 `MessagingErrorCode`가 없으면 플랫폼 `ErrorCode`가 `RESOURCE_EXHAUSTED`·`UNAVAILABLE`·`INTERNAL`일 때 `RETRYABLE`(오류 코드 이름은 플랫폼 코드)로 본다(PR 리뷰 반영).
 - **버킷·재시도(커밋 2)**: 묶음 발송 전 `acquire(토큰 수)`. 허용 속도는 경과 `e`초에서 `rate × max(1, e)/rampUp`(e < rampUp), 그 뒤 `rate`. 재시도는 직전 결과에 429가 섞였으면 `pauseFor`, 아니면 백오프 sleep 뒤 `acquire` → `sendPushOnly(재시도 대상)`. Properties `rate-per-second`(8000)·`ramp-up-seconds`(60)·`max-retries`(3)·`retry-initial-backoff-ms`(1000)·`quota-default-wait-seconds`(60), `Integer`이고 null·1 미만이면 기본값. yaml에는 앞의 둘만 env 줄을 둔다. 지표 `notification.batch.push.retry{reason=quota|server}`, `notification.batch.push.retry.exhausted`, `notification.batch.rate.wait.duration`.
-- **진행 기록(커밋 3)**: 시작할 때 `INSERT ... ON CONFLICT (type, run_date) DO NOTHING`. 충돌하면 `COMPLETED`·10분 이내 `RUNNING`은 건너뛰고, 10분 넘게 멈춘 `RUNNING`·재개 3회 미만 `FAILED`는 `WHERE id·status·heartbeat_at` 조건부 UPDATE로 선점(`resume_count + 1`)해 커서부터 이어 보낸다. 커서는 제출 순서상 앞에서부터 연속으로 끝난 청크의 마지막 회원 id까지만 옮긴다. 상수: 정체 판정 10분(`STALE_RUNNING_AFTER`), 재개 주기 5분(`RESUME_INTERVAL_MINUTES`, `initialDelay`도 5분), `FAILED` 재개 최대 3회(`MAX_FAILED_RESUMES`).
+- **진행 기록(커밋 3)**: 시작할 때 `INSERT ... ON CONFLICT (type, run_date) DO NOTHING`. 충돌하면 `COMPLETED`·30분 이내 `RUNNING`은 건너뛰고, 30분 넘게 멈춘 `RUNNING`·재개 3회 미만 `FAILED`는 `WHERE id·status·heartbeat_at` 조건부 UPDATE로 선점(`resume_count + 1`)해 커서부터 이어 보낸다. 커서는 제출 순서상 앞에서부터 연속으로 끝난 청크의 마지막 회원 id까지만 옮긴다. 상수: 정체 판정 30분(`STALE_RUNNING_AFTER`. 처음 10분에서 PR 리뷰 반영 때 바꿈: 429 정지 상한 120초에서 청크 하나 최악 대기가 11회 ≈ 22분이라 10분이면 살아 있는 실행을 선점할 수 있음, 2026-12-01 사람 결정), 재개 주기 5분(`RESUME_INTERVAL_MINUTES`, `initialDelay`도 5분), `FAILED` 재개 최대 3회(`MAX_FAILED_RESUMES`).
 - **측정 스크립트(커밋 4)**: `run-batch-measure.sh`가 `working_dir` 확인 뒤 오늘 행을 지우고, Runner 종료 로그가 나와도 배치 completed 로그가 없으면 실패로 끝낸다.
 
 ## 이유 (Rationale)
 - **측정(가짜 발송기 0ms, 100만 시드, 이 PC).** 자세한 수치·원시 파일·구간·표본 수는 결과 문서에 있다. 병렬도 2·4 0ms는 2회씩, 나머지는 1회 측정이다.
-  - 계산 하한: 토큰 1,053,803개를 초당 8,000, 램프업 60초로 보내면 `N/R + ramp/2` = 161.7초다.
+  - 계산 하한: 토큰 1,053,803개를 초당 8,000, 램프업 60초로 보내면 `N/R + ramp/2` = 161.7초다. 이 식은 발송이 램프업 뒤에 끝날 때(N ≥ 램프업 누적 허용량 240,066.7개)만 맞고, 램프업 안에서 끝나면 누적 허용량 곡선의 역함수로 계산한다(README 11-4, PR 리뷰 반영).
   - **목표 (2) 판정: 병렬도 4 달성 / 병렬도 2 182.4초 근소 미달 / 병렬도 1 222.4초.** 판정 기준은 "병렬도 4 `elapsedMs` ≤ 180,000ms"다(결과 문서 4절).
   - **병렬도 4**: 170,345ms, 172,699ms. 버킷 손실이 5.5·7.5초다.
   - **병렬도 2**: 180,591ms(외부 부하 보정 뒤에도 POSSIBLE), 다시 잰 2회차 182,411ms. 2회차 = 계산 하한 161.7초 + count 쿼리 등 5.1초 + 버킷 손실 약 15.6초(두 작업이 모두 예약하지 않는 빈 구간, **가설**). 이 손실 때문에 판정 병렬도를 4로 바꿨다.
@@ -58,14 +58,15 @@
 - **5xx 비율이 크면 배치가 크게 늘어난다.** 5xx 백오프는 세마포어를 쥔 작업 스레드가 쉰다. 묶음(최대 500토큰)에 5xx가 하나만 있어도 1초를 쉬므로, 토큰별 5xx 0.01이면 100만에서 묶음의 약 80%가 쉬어 병렬도 2로 약 20분 넘게 걸린다(계산, 결과 문서 "재시도 회차 조건"). 실제 FCM의 5xx가 토큰별로 고르게 오는지 호출 단위로 몰려 오는지는 **미확인**이다.
 
 **커밋 3 verifier 지적(문서화 항목)**
-- **컨테이너 시간대가 다르면 10분 판정이 틀린다.** 진행 기록 시각은 `Clock.systemDefaultZone()`의 `LocalDateTime`으로 쓰고 읽는다. 두 인스턴스(블루/그린 등)의 JVM 시간대가 다르거나 배포 사이에 시간대가 바뀌면 heartbeat가 몇 시간 어긋나 살아 있는 실행을 바로 선점하거나, 멈춘 실행을 몇 시간 못 잡는다. 운영 JVM 시간대는 **미확인**이다(`Dockerfile`에 TZ·`user.timezone` 설정 없음, [2026-11-04-kst-boundaries-without-tz-change](2026-11-04-kst-boundaries-without-tz-change.md)).
+- **컨테이너 시간대가 다르면 30분 정체 판정이 틀린다.** 진행 기록 시각은 `Clock.systemDefaultZone()`의 `LocalDateTime`으로 쓰고 읽는다. 두 인스턴스(블루/그린 등)의 JVM 시간대가 다르거나 배포 사이에 시간대가 바뀌면 heartbeat가 몇 시간 어긋나 살아 있는 실행을 바로 선점하거나, 멈춘 실행을 몇 시간 못 잡는다. 운영 JVM 시간대는 **미확인**이다(`Dockerfile`에 TZ·`user.timezone` 설정 없음, [2026-11-04-kst-boundaries-without-tz-change](2026-11-04-kst-boundaries-without-tz-change.md)).
 - **cron이 `-`(꺼짐)여도 재개 스케줄러는 돈다.** 별도 `@Scheduled`라 cron 설정과 관계없다. 오늘 행이 없으면 아무것도 하지 않으므로, cron을 끈 인스턴스는 다른 인스턴스가 만든 오늘 행만 이어받는다.
-- **측정 러너는 스케줄러 밖 스레드라, 같은 JVM의 재개 스케줄러가 측정 실행을 선점할 수 있다.** `LoadTestDailyQuestionOpenedRunner`는 `main` 스레드에서 배치를 부른다. 측정 실행의 heartbeat가 10분 넘게 멈추면 같은 JVM의 재개 스케줄러(스케줄러 스레드. 러너와 다른 스레드라 "풀 1이라 겹치지 않음"이 적용되지 않음)가 그 행을 선점한다. 이번 측정에서는 모든 회차가 기동 뒤 5분(첫 재개 시각) 전후에 끝나 판정까지 가지 않았고, 선점 경합 로그는 0줄이었다(결과 문서 7절).
-- **재개 스케줄러 상수.** `initialDelay` 5분(기동 직후 DB를 읽지 않음), 주기 5분, 정체 판정 10분, `FAILED` 재개 3회. 크래시부터 재개까지 최대 약 15분이다.
+- **측정 러너는 스케줄러 밖 스레드라, 같은 JVM의 재개 스케줄러가 측정 실행을 선점할 수 있다.** `LoadTestDailyQuestionOpenedRunner`는 `main` 스레드에서 배치를 부른다. 측정 실행의 heartbeat가 30분 넘게 멈추면 같은 JVM의 재개 스케줄러(스케줄러 스레드. 러너와 다른 스레드라 "풀 1이라 겹치지 않음"이 적용되지 않음)가 그 행을 선점한다. 이번 측정에서는 모든 회차가 기동 뒤 5분(첫 재개 시각) 전후에 끝나 판정까지 가지 않았고, 선점 경합 로그는 0줄이었다(결과 문서 7절).
+- **재개 스케줄러 상수.** `initialDelay` 5분(기동 직후 DB를 읽지 않음), 주기 5분, 정체 판정 30분, `FAILED` 재개 3회. 크래시부터 재개까지 최대 약 35분이다(정체 판정이 10분이던 때는 약 15분).
 
 **그 밖**
 - **실제 FCM 처리량은 미확인이다.** `sendEach`가 메시지마다 SDK 실행기(100 스레드)에서 요청한다면(결정 기록 [2026-11-30-push-bundle-send](2026-11-30-push-bundle-send.md) 남은 리스크, javap 근거. 이번에 다시 보지 않음) 상한은 100 ÷ 왕복 시간이다. 왕복 12.5ms를 넘으면 초당 8,000에 못 미친다. 계산은 결과 문서 9절.
 - **재개하면 중복이 생길 수 있다.** 진행 중이던 청크(최대 병렬도 × 1,000명)는 다시 보낸다.
 - **SDK와 앱의 재시도가 곱해진다.** SDK가 503을 이미 4회 재시도하므로 `UNAVAILABLE`은 최악 (1+4) × (1+3) = 20번 요청된다(계산).
+- **버킷은 HTTP 시도가 아니라 메시지를 센다.** SDK의 503 자체 재시도(최대 4회)는 버킷에 들어가지 않는다. 이 재시도를 끌 수 있는지는 **미확인**이다(firebase-admin-java #1075 보고, PR 리뷰 CodeRabbit 지적. 이슈 내용은 직접 확인하지 않음).
 - **호출 전체 예외의 ErrorCode 매핑은 미확인이다.** 네트워크 오류 등이 어느 코드로 오는지 확인하지 못했다. 빠지는 오류는 지금처럼 `FAILED`다.
 - 측정은 이 PC·로컬 Docker Postgres·가짜 발송기 기준이다.

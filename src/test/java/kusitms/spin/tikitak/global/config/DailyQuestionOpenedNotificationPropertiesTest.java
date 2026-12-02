@@ -230,6 +230,45 @@ class DailyQuestionOpenedNotificationPropertiesTest extends UnitTest {
 	}
 
 	@Test
+	@DisplayName("quota-max-wait-seconds 키가 없거나 비어 있거나 0·음수면 바인딩된 빈은 기본값 120초를 갖는다")
+	void bindsDefaultQuotaMaxWaitWhenAbsentEmptyOrLessThanOne() {
+		propertiesRunner.run(context -> {
+			assertThat(context).hasNotFailed();
+
+			DailyQuestionOpenedNotificationProperties properties =
+					context.getBean(DailyQuestionOpenedNotificationProperties.class);
+			assertThat(properties.quotaMaxWaitSeconds()).isEqualTo(120);
+			assertThat(properties.quotaMaxWait()).isEqualTo(Duration.ofSeconds(120));
+		});
+		for (String value : List.of("", "0", "-2")) {
+			propertiesRunner
+					.withPropertyValues("notification.daily-question-opened.quota-max-wait-seconds=" + value)
+					.run(context -> {
+						assertThat(context).hasNotFailed();
+
+						assertThat(context.getBean(DailyQuestionOpenedNotificationProperties.class).quotaMaxWaitSeconds())
+								.as("quota-max-wait-seconds=%s", value)
+								.isEqualTo(120);
+					});
+		}
+	}
+
+	@Test
+	@DisplayName("quota-max-wait-seconds가 있으면 바인딩된 빈이 그 값을 갖고, Duration으로 바뀐다")
+	void bindsGivenQuotaMaxWait() {
+		propertiesRunner
+				.withPropertyValues("notification.daily-question-opened.quota-max-wait-seconds=30")
+				.run(context -> {
+					assertThat(context).hasNotFailed();
+
+					DailyQuestionOpenedNotificationProperties properties =
+							context.getBean(DailyQuestionOpenedNotificationProperties.class);
+					assertThat(properties.quotaMaxWaitSeconds()).isEqualTo(30);
+					assertThat(properties.quotaMaxWait()).isEqualTo(Duration.ofSeconds(30));
+				});
+	}
+
+	@Test
 	@DisplayName("main application.yaml의 rate-per-second·ramp-up-seconds 줄을 env 없이 바인딩하면(빈 값) 기동이 실패하지 않고 기본값이다")
 	void bindsDefaultRateFromMainApplicationYamlWithoutEnv() throws IOException {
 		List<PropertySource<?>> mainYaml = new YamlPropertySourceLoader()

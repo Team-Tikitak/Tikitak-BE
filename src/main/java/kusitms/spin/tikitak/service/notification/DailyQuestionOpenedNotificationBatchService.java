@@ -54,6 +54,8 @@ import java.util.stream.Collectors;
  * 발송 속도와 재시도: 실행마다 {@link PushRateLimiter}를 새로 만들고, 묶음을 보내기 전에 토큰 수만큼 {@link PushRateLimiter#acquire}한다.
  * 결과에 재시도할 수 있는 토큰이 있으면 그 토큰만 최대 {@code maxRetries}회 다시 보낸다. 직전 결과에 429가 섞였으면 limiter 전체를
  * Retry-After(없으면 {@code quotaDefaultWait}) 동안 멈추고, 아니면(5xx) 그 작업 스레드에서 {@code 첫 대기 × 2^k}만큼 쉰다.
+ * 429 멈춤은 {@code quotaMaxWait}(기본 120초)를 넘지 않게 자른다. 재시도를 다 썼을 때 마지막 결과가 429였어도 limiter를 같은 방식으로
+ * 멈춘다(다시 보내지는 않음). 다른 청크가 한도 초과 직후 바로 보내지 않게 하려는 것이다.
  * 재시도 중 발송이 예외를 던지면 첫 시도의 예외와 같이 그 묶음 회원 전부 failure이고 재시도를 멈춘다.
  * 재시도를 다 써도 남은 토큰은 {@code push.retry.exhausted}로 세고 warn 로그만 남긴다(회원 success/failure는 바뀌지 않음).
  * 기다리는 중 인터럽트되면 인터럽트 플래그를 되살린다. 첫 발송 전이면 그 묶음을 보내지 않고 회원을 failure로 세고, 재시도 중이면 남은 토큰을
@@ -63,6 +65,8 @@ import java.util.stream.Collectors;
  * 세마포어로 진행 중인 청크를 병렬도 이하로 막는다. 청크 사이 발송 순서는 정해지지 않고, 청크 안 묶음 순서는 그대로다.
  * 모든 청크 작업이 끝난 뒤 반환한다. 페이지 조회 실패·제출 거부는 제출을 멈추고 넘긴 작업을 모두 기다린 뒤 원래 예외를 던진다.
  * 작업 밖으로 빠져나온 예외(작업 안 {@code catch (Exception)}에 안 걸리는 {@code Error} 등)는 모든 작업을 기다린 뒤 처음 것을 그대로 던진다.
+ * 작업 밖으로 빠져나온 예외나 limiter 대기 인터럽트로 끝난 청크가 생기면, 배치 스레드는 다음 페이지를 읽기 전과 세마포어를 얻은 뒤에
+ * 이를 확인해 새 청크 제출을 멈춘다(이미 넘긴 작업은 기다린다). 끝 처리(예외 전파·{@code FAILED})는 그대로다.
  * <p>
  * 진행 기록과 재개: 시작할 때 {@link NotificationBatchRunService}로 오늘(KST) 행을 선점한다(규칙은 그 클래스 javadoc).
  * 선점하지 못하면 발송 없이 끝내고, 선점 INSERT·SELECT 예외는 그대로 전파한다(발송 안 함). 재개면 커서 다음 회원부터 키셋으로 읽는다.
@@ -201,7 +205,7 @@ public class DailyQuestionOpenedNotificationBatchService {
 	 * 오늘 행이 멈춘 {@code RUNNING}이거나 재개 횟수가 남은 {@code FAILED}면 커서부터 이어 보낸다. 오늘 행이 없으면 아무것도 하지 않는다.
 	 * 스케줄러 풀이 1이라 같은 인스턴스의 정시 실행과 겹치지 않는다. 할 일이 없는 경우는 주기마다 반복되므로 debug 로그만 남긴다.
 	 * FCM이 설정되지 않았으면 로그 없이 끝낸다. 첫 실행도 기동 {@value #RESUME_INTERVAL_MINUTES}분 뒤라 기동 직후 DB를 읽지 않는다
-	 * (heartbeat 10분 판정이 있어 첫 실행을 미뤄도 크래시 뒤 재개까지의 최대 지연은 그대로다).
+	 * (heartbeat 30분 판정이 있어 첫 실행을 미뤄도 크래시 뒤 재개까지의 최대 지연은 그대로다).
 	 */
 	@Scheduled(initialDelay = RESUME_INTERVAL_MINUTES, fixedDelay = RESUME_INTERVAL_MINUTES, timeUnit = TimeUnit.MINUTES)
 	public void resumeDailyQuestionOpenedNotifications() {
@@ -290,6 +294,9 @@ public class DailyQuestionOpenedNotificationBatchService {
 		try {
 			long afterMemberId = claim.resumeFromMemberId();
 			while (true) {
+				if (shouldStopSubmitting(run)) {
+					break;
+				}
 				Timer.Sample pageSample = Timer.start(meterRegistry);
 				// 회원 페이지 조회 실패는 제출을 멈추고, finally에서 넘긴 청크를 모두 기다린 뒤 전파한다(completed 로그 없음).
 				List<Long> memberIds = teamMemberRepository.findDistinctMemberIdsWithActiveMembership(
@@ -307,6 +314,11 @@ public class DailyQuestionOpenedNotificationBatchService {
 				afterMemberId = memberIds.get(memberIds.size() - 1);
 
 				permits.acquireUninterruptibly();
+				// 세마포어를 기다리는 동안 끝난 청크가 실패했을 수 있다. 이 페이지는 넘기지 않는다(커서에 등록하기 전이라 건너뛰지 않음).
+				if (shouldStopSubmitting(run)) {
+					permits.release();
+					break;
+				}
 				// 작업이 끝나기 전에 순서에 넣어야 커서가 이 청크를 건너뛰지 않는다.
 				int chunkIndex = run.record().register(afterMemberId);
 				boolean submitted = false;
@@ -331,6 +343,21 @@ public class DailyQuestionOpenedNotificationBatchService {
 		}
 		rethrowChunkFailure(run.chunkFailure().get());
 		return new SendOutcome(recipientCount, run);
+	}
+
+	/**
+	 * 작업 밖으로 빠져나온 예외나 limiter 대기 인터럽트로 끝난 청크가 있으면 새 청크 제출을 멈춘다. 멈출 때 warn 로그를 남긴다.
+	 * 인터럽트는 종료 신호일 가능성이 높고, 빠져나온 예외는 배치가 어차피 실패로 끝나므로 남은 회원을 더 보내지 않는다(재개 대상).
+	 */
+	private static boolean shouldStopSubmitting(BatchRun run) {
+		boolean chunkFailed = run.chunkFailure().get() != null;
+		boolean interrupted = run.record().interrupted();
+		if (!chunkFailed && !interrupted) {
+			return false;
+		}
+		log.warn("Daily question opened notification batch stops submitting new chunks; waiting for submitted chunks. "
+				+ "chunkFailed={}, limiterInterrupted={}", chunkFailed, interrupted);
+		return true;
 	}
 
 	private static void logSkipped(Claim claim, boolean resumeTrigger) {
@@ -465,7 +492,8 @@ public class DailyQuestionOpenedNotificationBatchService {
 
 	/**
 	 * 재시도할 수 있는 토큰만 최대 {@code maxRetries}회 다시 보낸다.
-	 * 직전 결과에 429가 섞였으면 limiter 전체를 Retry-After(없으면 기본 대기) 동안 멈추고, 아니면 이 스레드에서 지수 백오프로 쉰다.
+	 * 직전 결과에 429가 섞였으면 limiter 전체를 Retry-After(없으면 기본 대기, 상한으로 자름) 동안 멈추고, 아니면 이 스레드에서 지수 백오프로 쉰다.
+	 * 재시도를 다 썼을 때 마지막 결과가 429면 다시 보내지 않고 limiter만 같은 방식으로 멈춘다.
 	 *
 	 * @return 재시도 호출이 예외를 던졌으면 false, 아니면 true
 	 */
@@ -476,8 +504,7 @@ public class DailyQuestionOpenedNotificationBatchService {
 			boolean quota = result.quotaExceeded();
 			try {
 				if (quota) {
-					run.limiter().pauseFor(
-							result.retryAfter() != null ? result.retryAfter() : properties.quotaDefaultWait());
+					run.limiter().pauseFor(quotaWait(result));
 				} else {
 					backoffSleeper.sleep(properties.retryInitialBackoff().multipliedBy(1L << attempt));
 				}
@@ -502,12 +529,30 @@ public class DailyQuestionOpenedNotificationBatchService {
 			pending = result.retryTargets();
 		}
 		if (!pending.isEmpty()) {
+			if (result.quotaExceeded()) {
+				// 다시 보내지 않아도 한도 초과는 전역 상태라 다른 청크가 바로 보내지 않게 멈춘다.
+				run.limiter().pauseFor(quotaWait(result));
+			}
 			run.retryExhaustedCounter().increment(pending.size());
 			log.warn("Retries exhausted for daily question opened notification tokens. memberCount={}, "
 					+ "firstMemberId={}, lastMemberId={}, exhaustedTokenCount={}, maxRetries={}", memberIds.size(),
 					memberIds.get(0), memberIds.get(memberIds.size() - 1), pending.size(), properties.maxRetries());
 		}
 		return true;
+	}
+
+	/**
+	 * 429 결과의 limiter 멈춤 시간. Retry-After가 없으면 기본 대기이고, {@code quotaMaxWait}보다 길면 그 값으로 자른다(warn 로그).
+	 */
+	private Duration quotaWait(PushOnlyResult result) {
+		Duration requested = result.retryAfter() != null ? result.retryAfter() : properties.quotaDefaultWait();
+		Duration max = properties.quotaMaxWait();
+		if (requested.compareTo(max) <= 0) {
+			return requested;
+		}
+		log.warn("Quota wait for daily question opened notification exceeds the cap; capping. requestedSeconds={}, "
+				+ "capSeconds={}, fromRetryAfter={}", requested.toSeconds(), max.toSeconds(), result.retryAfter() != null);
+		return max;
 	}
 
 	/**

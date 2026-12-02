@@ -65,9 +65,9 @@ class NotificationBatchRunServiceTest extends UnitTest {
 	}
 
 	@Test
-	@DisplayName("RUNNING heartbeat가 정확히 10분 전이면 진행 중으로 보고, 1마이크로초라도 더 오래되면 선점한다")
-	void treatsRunningAsStaleOnlyAfterTenMinutes() {
-		LocalDateTime boundary = NOW.minusMinutes(10);
+	@DisplayName("RUNNING heartbeat가 정확히 30분 전이면 진행 중으로 보고, 1마이크로초라도 더 오래되면 선점한다")
+	void treatsRunningAsStaleOnlyAfterThirtyMinutes() {
+		LocalDateTime boundary = NOW.minusMinutes(30);
 		givenExisting(run(NotificationBatchRunStatus.RUNNING, 400L, 0, boundary));
 
 		assertThat(service().claimOrStart(TYPE, RUN_DATE).outcome()).isEqualTo(Outcome.RUNNING_ELSEWHERE);

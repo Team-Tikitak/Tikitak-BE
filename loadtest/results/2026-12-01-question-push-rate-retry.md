@@ -79,7 +79,7 @@
 ## 2. 계산 하한
 
 - 버킷 누적 허용량은 경과 `e`초까지 `rate × e² / (2 × ramp)`(램프업 중, 첫 1초는 `rate/ramp × e`)이고 램프업 끝(60초)에 240,066.7개다(`PushRateLimiter.allowanceAt`, 계산).
-- 토큰 1,053,803개를 다 내주는 시각은 60 + (1,053,803 − 240,066.7) ÷ 8,000 = **161.717초**(계산)다. 계약의 `T = N/R + ramp/2` = 161.7초와 같다.
+- 토큰 1,053,803개를 다 내주는 시각은 60 + (1,053,803 − 240,066.7) ÷ 8,000 = **161.717초**(계산)다. 계약의 `T = N/R + ramp/2` = 161.7초와 같다. 이 식은 발송이 램프업 뒤에 끝날 때(N ≥ 240,066.7)만 맞고, 램프업 안에서 끝나면 누적 허용량 곡선의 역함수로 계산한다(README 11-4, #241 PR 리뷰 반영).
 - 버킷은 started 로그 직후 만들어지므로 `elapsedMs`의 하한은 "배치 시작 → started 로그"(count 쿼리 포함) + 161.717초다. 버킷은 쉬는 동안 허용량을 쌓지 않아, 작업 스레드가 예약하지 않는 순간의 허용량은 버려진다.
 
 ## 3. 결과 표
@@ -193,7 +193,7 @@
 
 - 출처: `-summary.txt`의 `batch_run_rows_deleted_before`, `batch_run_after`, `resume_count_applied`, `claim_conflict_log_lines`(앱 로그에서 `another run claimed it first`, `batch run row was not updated`, `claimed by another run`, `notification batch skipped`, `finished with chunks interrupted`를 센 값), `-batch-run.txt`.
 - **재개 스케줄러는 측정 중 첫 실행 시각에 이르지 않았다(추정).** 첫 실행은 스케줄 등록 5분 뒤(`initialDelay`)이고, 등록은 `Started` 로그 직전이다. 각 회차 앱은 `Started` 뒤 약 2분 50초~4분 20초 안에 꺼졌다(`Started` → `-pgss.txt` 수정 시각: 14:33:10 → 14:36:17, 14:39:49 → 14:43:37, 14:46:57 → 14:51:15, 14:54:31 → 14:57:37, 15:00:34 → 15:03:28, 15:23:58 → 15:26:55, 계산). 할 일이 없을 때 스케줄러는 debug 로그만 남기므로(info 레벨에서는 안 보임) 실행 여부를 로그로 직접 확인하지는 못했다.
-- 측정 실행의 heartbeat는 청크가 끝날 때마다 갱신됐다(커서 UPDATE 630~1,003회, 3절). 10분 정체 판정에 가까워진 회차는 없다.
+- 측정 실행의 heartbeat는 청크가 끝날 때마다 갱신됐다(커서 UPDATE 630~1,003회, 3절). 10분 정체 판정(측정 당시 값. PR 리뷰 반영 뒤 30분)에 가까워진 회차는 없다.
 - 스크립트의 "completed 로그가 없으면 실패" 확인은 실제 회차로는 보지 못했다(여섯 회차 모두 completed). 스크립트의 그 부분을 떼어 가짜 로그(건너뜀 로그, 인터럽트 `FAILED` 로그, completed 로그) 세 가지에 돌려 앞의 둘은 `batch-not-completed`, 마지막은 `ok`가 되는 것을 확인했다(콘솔 확인, 원시 파일 없음).
 
 ## 8. 지표를 읽을 때 주의 (커밋 2·3 verifier 지적 포함)

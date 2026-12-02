@@ -15,6 +15,8 @@ import java.time.Duration;
  * @param maxRetries              재시도할 수 있는 실패 토큰의 최대 재시도 횟수. 비어 있거나 1 미만이면 기본값 3
  * @param retryInitialBackoffMs   5xx 재시도의 첫 대기(ms). k번째 재시도(0부터)는 이 값 × 2^k. 비어 있거나 1 미만이면 기본값 1000
  * @param quotaDefaultWaitSeconds 429에 Retry-After가 없을 때 발송 전체를 멈추는 시간(초). 비어 있거나 1 미만이면 기본값 60
+ * @param quotaMaxWaitSeconds     429로 발송 전체를 한 번에 멈추는 시간의 상한(초). Retry-After나 기본 대기가 이보다 길면 이 값으로 자른다.
+ *                                비어 있거나 1 미만이면 기본값 120
  */
 @ConfigurationProperties(prefix = "notification.daily-question-opened")
 public record DailyQuestionOpenedNotificationProperties(
@@ -25,7 +27,8 @@ public record DailyQuestionOpenedNotificationProperties(
 		Integer rampUpSeconds,
 		Integer maxRetries,
 		Integer retryInitialBackoffMs,
-		Integer quotaDefaultWaitSeconds
+		Integer quotaDefaultWaitSeconds,
+		Integer quotaMaxWaitSeconds
 ) {
 
 	/**
@@ -50,6 +53,8 @@ public record DailyQuestionOpenedNotificationProperties(
 
 	public static final int DEFAULT_QUOTA_DEFAULT_WAIT_SECONDS = 60;
 
+	public static final int DEFAULT_QUOTA_MAX_WAIT_SECONDS = 120;
+
 	public DailyQuestionOpenedNotificationProperties {
 		if (cron == null || cron.isBlank()) {
 			cron = DEFAULT_CRON;
@@ -63,6 +68,7 @@ public record DailyQuestionOpenedNotificationProperties(
 		maxRetries = positiveOrDefault(maxRetries, DEFAULT_MAX_RETRIES);
 		retryInitialBackoffMs = positiveOrDefault(retryInitialBackoffMs, DEFAULT_RETRY_INITIAL_BACKOFF_MS);
 		quotaDefaultWaitSeconds = positiveOrDefault(quotaDefaultWaitSeconds, DEFAULT_QUOTA_DEFAULT_WAIT_SECONDS);
+		quotaMaxWaitSeconds = positiveOrDefault(quotaMaxWaitSeconds, DEFAULT_QUOTA_MAX_WAIT_SECONDS);
 	}
 
 	public Duration retryInitialBackoff() {
@@ -71,6 +77,10 @@ public record DailyQuestionOpenedNotificationProperties(
 
 	public Duration quotaDefaultWait() {
 		return Duration.ofSeconds(quotaDefaultWaitSeconds);
+	}
+
+	public Duration quotaMaxWait() {
+		return Duration.ofSeconds(quotaMaxWaitSeconds);
 	}
 
 	private static Integer positiveOrDefault(Integer value, int defaultValue) {

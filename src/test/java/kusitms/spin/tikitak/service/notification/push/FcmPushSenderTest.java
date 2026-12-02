@@ -17,6 +17,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
+import org.mockito.quality.Strictness;
 
 import java.time.Duration;
 import java.util.List;
@@ -30,6 +31,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
 class FcmPushSenderTest extends UnitTest {
 
@@ -113,6 +115,37 @@ class FcmPushSenderTest extends UnitTest {
 				PushResult.failed("INVALID_ARGUMENT", "invalid argument")
 		);
 		assertThat(results).noneMatch(PushResult::isQuotaExceeded);
+	}
+
+	@Test
+	@DisplayName("토큰별 MessagingErrorCode가 없으면 플랫폼 ErrorCode RESOURCE_EXHAUSTED·UNAVAILABLE·INTERNAL은 RETRYABLE, 그 밖과 둘 다 없으면 FAILED다")
+	void mapsPlatformErrorCodeWhenMessagingErrorCodeIsMissing() throws Exception {
+		FcmPushSender sender = new FcmPushSender(Optional.of(firebaseMessaging));
+		givenResponses(
+				failedResponse(null, ErrorCode.RESOURCE_EXHAUSTED, "exhausted", httpResponse(429, "30")),
+				failedResponse(null, ErrorCode.UNAVAILABLE, "unavailable", httpResponse(503, null)),
+				failedResponse(null, ErrorCode.INTERNAL, "internal", null),
+				failedResponse(null, ErrorCode.INVALID_ARGUMENT, "invalid", null),
+				failedResponse(null, null, "unknown", null),
+				// MessagingErrorCode가 있으면 플랫폼 코드와 상관없이 지금 분류를 따른다.
+				failedResponse(MessagingErrorCode.UNREGISTERED, ErrorCode.NOT_FOUND, "unregistered", null),
+				failedResponse(MessagingErrorCode.INVALID_ARGUMENT, ErrorCode.UNAVAILABLE, "invalid-with-503", null)
+		);
+
+		List<PushResult> results = sender.send(List.of("t-1", "t-2", "t-3", "t-4", "t-5", "t-6", "t-7"), MESSAGE);
+
+		assertThat(results).containsExactly(
+				PushResult.retryable("RESOURCE_EXHAUSTED", "exhausted", Duration.ofSeconds(30)),
+				PushResult.retryable("UNAVAILABLE", "unavailable", null),
+				PushResult.retryable("INTERNAL", "internal", null),
+				PushResult.failed(null, "invalid"),
+				PushResult.failed(null, "unknown"),
+				PushResult.invalidToken("UNREGISTERED", "unregistered"),
+				PushResult.failed("INVALID_ARGUMENT", "invalid-with-503")
+		);
+		// 플랫폼 RESOURCE_EXHAUSTED도 429로 본다(배치가 limiter 전체를 멈춤).
+		assertThat(results.get(0).isQuotaExceeded()).isTrue();
+		assertThat(results.subList(1, results.size())).noneMatch(PushResult::isQuotaExceeded);
 	}
 
 	@Test
@@ -275,6 +308,21 @@ class FcmPushSenderTest extends UnitTest {
 			IncomingHttpResponse httpResponse) {
 		FirebaseMessagingException exception = mock(FirebaseMessagingException.class);
 		when(exception.getMessagingErrorCode()).thenReturn(errorCode);
+		when(exception.getMessage()).thenReturn(message);
+		when(exception.getHttpResponse()).thenReturn(httpResponse);
+		return failedResponse(exception);
+	}
+
+	/**
+	 * 토큰별 오류에 MessagingErrorCode와 플랫폼 ErrorCode를 함께 준다. 쓰이지 않는 stub이 있어도 되게 lenient로 둔다
+	 * (MessagingErrorCode로 분류가 끝나면 플랫폼 코드·헤더를 읽지 않는다).
+	 */
+	private static SendResponse failedResponse(MessagingErrorCode errorCode, ErrorCode platformErrorCode,
+			String message, IncomingHttpResponse httpResponse) {
+		FirebaseMessagingException exception = mock(FirebaseMessagingException.class, withSettings().strictness(
+				Strictness.LENIENT));
+		when(exception.getMessagingErrorCode()).thenReturn(errorCode);
+		when(exception.getErrorCode()).thenReturn(platformErrorCode);
 		when(exception.getMessage()).thenReturn(message);
 		when(exception.getHttpResponse()).thenReturn(httpResponse);
 		return failedResponse(exception);

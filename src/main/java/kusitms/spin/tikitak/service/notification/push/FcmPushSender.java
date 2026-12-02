@@ -28,7 +28,9 @@ import java.util.regex.Pattern;
  * {@link #isAvailable()}이 false를 돌려준다.
  * <ul>
  *   <li>토큰별 {@code QUOTA_EXCEEDED}(429)·{@code UNAVAILABLE}·{@code INTERNAL}은 {@link PushStatus#RETRYABLE},
- *   {@code UNREGISTERED}는 {@link PushStatus#INVALID_TOKEN}, 그 밖은 {@link PushStatus#FAILED}로 돌려준다.</li>
+ *   {@code UNREGISTERED}는 {@link PushStatus#INVALID_TOKEN}, 그 밖은 {@link PushStatus#FAILED}로 돌려준다.
+ *   토큰별 오류에 {@link MessagingErrorCode}가 없으면 플랫폼 {@link ErrorCode}를 보고, {@code RESOURCE_EXHAUSTED}(429)·{@code UNAVAILABLE}·
+ *   {@code INTERNAL}이면 {@link PushStatus#RETRYABLE}(오류 코드 이름은 플랫폼 코드 이름), 그 밖은 {@link PushStatus#FAILED}로 돌려준다.</li>
  *   <li>호출 전체가 {@link FirebaseMessagingException}으로 실패하면 {@code RESOURCE_EXHAUSTED}·{@code UNAVAILABLE}·{@code INTERNAL}은
  *   모든 토큰을 {@link PushStatus#RETRYABLE}로, 그 밖은 {@link PushStatus#FAILED}로 돌려준다.</li>
  *   <li>{@link PushStatus#RETRYABLE}이면 응답의 {@code Retry-After} 헤더에서 정수 초만 읽어 {@link PushResult#retryAfter()}에 담는다.
@@ -108,6 +110,11 @@ public class FcmPushSender implements PushSender {
 		}
 		if (errorCode != null && RETRYABLE_MESSAGING_ERROR_CODES.contains(errorCode)) {
 			return PushResult.retryable(errorCodeName, exception.getMessage(), retryAfter(exception));
+		}
+		ErrorCode platformErrorCode = exception.getErrorCode();
+		if (errorCode == null && platformErrorCode != null && RETRYABLE_ERROR_CODES.contains(platformErrorCode)) {
+			// FCM 오류 상세가 없으면 SDK가 MessagingErrorCode를 비워 두므로 플랫폼 ErrorCode(HTTP 상태 기반)로 가른다.
+			return PushResult.retryable(platformErrorCode.name(), exception.getMessage(), retryAfter(exception));
 		}
 		return PushResult.failed(errorCodeName, exception.getMessage());
 	}
