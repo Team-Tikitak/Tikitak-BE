@@ -54,18 +54,18 @@ class DailyQuestionOpenedNotificationPropertiesTest extends UnitTest {
 			.withBean(DailyQuestionOpenedNotificationBatchService.class);
 
 	@Test
-	@DisplayName("설정 키가 없으면 바인딩된 빈의 cron은 매일 자정이다")
+	@DisplayName("설정 키가 없으면 바인딩된 빈의 cron은 기본 시각(매일 KST 10:03)이다")
 	void bindsDefaultCronWhenKeyIsAbsent() {
 		propertiesRunner.run(context -> {
 			assertThat(context).hasNotFailed();
 
 			assertThat(context.getBean(DailyQuestionOpenedNotificationProperties.class).cron())
-					.isEqualTo("0 0 0 * * *");
+					.isEqualTo("0 3 10 * * *");
 		});
 	}
 
 	@Test
-	@DisplayName("설정 값이 빈 문자열이면 바인딩된 빈의 cron은 매일 자정이다")
+	@DisplayName("설정 값이 빈 문자열이면 바인딩된 빈의 cron은 기본 시각(매일 KST 10:03)이다")
 	void bindsDefaultCronWhenValueIsEmpty() {
 		propertiesRunner
 				.withPropertyValues("notification.daily-question-opened.cron=")
@@ -73,7 +73,7 @@ class DailyQuestionOpenedNotificationPropertiesTest extends UnitTest {
 					assertThat(context).hasNotFailed();
 
 					assertThat(context.getBean(DailyQuestionOpenedNotificationProperties.class).cron())
-							.isEqualTo("0 0 0 * * *");
+							.isEqualTo("0 3 10 * * *");
 				});
 	}
 
@@ -376,13 +376,13 @@ class DailyQuestionOpenedNotificationPropertiesTest extends UnitTest {
 	}
 
 	@Test
-	@DisplayName("cron 키가 없으면 배치가 기본값(매일 자정) cron 작업으로 등록된다")
+	@DisplayName("cron 키가 없으면 배치가 기본값(매일 KST 10:03) cron 작업으로 등록된다")
 	void registersCronTaskWithDefaultExpression() {
 		schedulingRunner.run(context -> {
 			assertThat(context).hasNotFailed();
 
 			assertThat(cronExpressions(context.getBean(ScheduledTaskHolder.class)))
-					.containsExactly("0 0 0 * * *");
+					.containsExactly("0 3 10 * * *");
 		});
 	}
 

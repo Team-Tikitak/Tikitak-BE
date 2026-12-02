@@ -5,7 +5,7 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 import java.time.Duration;
 
 /**
- * @param cron                    배치 실행 cron(KST). 비어 있으면 매일 자정
+ * @param cron                    배치 실행 cron(KST). 비어 있으면 매일 KST 10:03
  * @param chunkSize               한 번에 읽는 회원 수(회원 id 키셋 페이지 크기). 1 미만이면 기본값
  * @param parallelism             동시에 처리하는 청크(토큰 조회 + 묶음 발송) 수이자 전용 executor 스레드 수. 비어 있거나 1 미만이면 기본값 1.
  *                                {@code application.yaml}의 {@code ${...:}}처럼 빈 값이 들어오면 {@code int}로는 바인딩이 실패해
@@ -37,7 +37,7 @@ public record DailyQuestionOpenedNotificationProperties(
 	public static final String BEAN_NAME =
 			"notification.daily-question-opened-kusitms.spin.tikitak.global.config.DailyQuestionOpenedNotificationProperties";
 
-	public static final String DEFAULT_CRON = "0 0 0 * * *";
+	public static final String DEFAULT_CRON = "0 3 10 * * *";
 
 	public static final int DEFAULT_CHUNK_SIZE = 1000;
 
