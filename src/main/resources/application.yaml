@@ -99,3 +99,10 @@ kakao:
 
 firebase:
   credentials-base64: ${FIREBASE_CREDENTIALS_BASE64:}
+
+notification:
+  daily-question-opened:
+    cron: ${DAILY_QUESTION_OPENED_NOTIFICATION_CRON:}
+    parallelism: ${DAILY_QUESTION_OPENED_NOTIFICATION_PARALLELISM:}
+    rate-per-second: ${DAILY_QUESTION_OPENED_NOTIFICATION_RATE_PER_SECOND:}
+    ramp-up-seconds: ${DAILY_QUESTION_OPENED_NOTIFICATION_RAMP_UP_SECONDS:}
