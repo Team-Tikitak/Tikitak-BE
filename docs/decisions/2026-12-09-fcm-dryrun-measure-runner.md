@@ -36,6 +36,7 @@
   - 처리량 = 단계 메시지 수 ÷ 그 단계 첫 묶음 시작부터 마지막 묶음 끝까지의 벽시계 시간.
   - 로그에 실제 토큰은 앞 6자·뒤 4자만 남긴다. 묶음·단계 로그에 `token=fake|real`을 남긴다.
   - 어느 묶음이든 `QUOTA_EXCEEDED`가 오면 아직 시작하지 않은 묶음과 이후 단계를 보내지 않는다(`stopped` 로그). 동시 4에서 이미 시작한 묶음(최대 3개)은 끝까지 간다.
+  - measure 단계에서 한 묶음의 `sendEach`가 예외를 던지면 풀을 닫고(`shutdownNow`) 이미 보내는 중인 묶음이 끝나기를 최대 30초 기다린 뒤 `failed` 로그를 남긴다. 30초 안에 안 끝나면 `send pool did not terminate` warn 한 줄을 남기고 원래 예외로 끝난다.
 - 측정 스크립트 `loadtest/scripts/run-fcm-dryrun-measure.sh`(README 12번)
   - KST 09:55~10:12(운영 질문 도착 알림 10:03)와 매시 :00/:15/:30/:45 앞뒤 2분을 피해서만 시작한다.
   - 실제 토큰 회차 사이를 90초 이상 띄운다. `--real-token-measure`면 measure·probe도 실제 토큰이다.

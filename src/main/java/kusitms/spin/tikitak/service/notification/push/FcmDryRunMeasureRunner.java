@@ -88,6 +88,8 @@ public class FcmDryRunMeasureRunner implements ApplicationRunner {
 
 	private static final String MEASURE_THREAD_NAME = "fcm-dryrun-measure";
 	private static final String SEND_THREAD_PREFIX = "fcm-dryrun-send-";
+	/** 단계가 예외로 끝날 때 이미 보내는 중인 묶음이 끝나기를 기다리는 최대 시간. */
+	static final long SEND_POOL_TERMINATION_TIMEOUT_SECONDS = 30;
 
 	private final FcmDryRunProperties properties;
 	private final Optional<FirebaseMessaging> firebaseMessaging;
@@ -177,7 +179,7 @@ public class FcmDryRunMeasureRunner implements ApplicationRunner {
 	/**
 	 * 묶음을 보내고 묶음마다, 단계 끝에 한 번 로그를 남긴다. 메시지는 호출 전에 모두 만들어 두므로 시간에 들어가지 않는다.
 	 * measure 단계는 {@code concurrency}개 스레드의 전용 고정 풀에서 보내고(1이어도 풀 사용), 다른 단계는 호출 스레드에서 순서대로 보낸다.
-	 * 풀은 단계가 끝나면 닫는다. 한도 브레이크가 걸린 뒤 시작하려던 묶음은 보내지 않고 로그·집계에서 뺀다.
+	 * 풀은 단계가 끝나면 닫고, 예외로 끝나면 보내는 중인 묶음이 끝나기를 최대 30초 기다린다. 한도 브레이크가 걸린 뒤 시작하려던 묶음은 보내지 않고 로그·집계에서 뺀다.
 	 *
 	 * @param summaryToken 단계 요약 줄의 토큰 종류(fake|real|mixed)
 	 */
@@ -210,9 +212,25 @@ public class FcmDryRunMeasureRunner implements ApplicationRunner {
 				}
 			} finally {
 				pool.shutdownNow();
+				awaitSendPoolTermination(pool, phase);
 			}
 		}
 		logPhaseSummary(phase, summaryToken, timings);
+	}
+
+	/**
+	 * 풀을 닫은 뒤 이미 보내는 중인 묶음이 끝나기를 최대 {@link #SEND_POOL_TERMINATION_TIMEOUT_SECONDS}초 기다린다.
+	 * 단계가 예외로 끝날 때 failed 로그가 실행 중 묶음보다 먼저 남지 않게 한다. 원래 예외를 덮지 않도록 여기서는 던지지 않는다.
+	 */
+	private static void awaitSendPoolTermination(ExecutorService pool, String phase) {
+		try {
+			if (!pool.awaitTermination(SEND_POOL_TERMINATION_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+				log.warn("FCM dry run send pool did not terminate within {}s phase={}",
+						SEND_POOL_TERMINATION_TIMEOUT_SECONDS, phase);
+			}
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+		}
 	}
 
 	/**

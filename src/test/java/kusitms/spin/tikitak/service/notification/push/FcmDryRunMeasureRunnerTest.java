@@ -18,6 +18,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.mockito.ArgumentCaptor;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.DefaultApplicationArguments;
@@ -27,6 +28,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 
@@ -352,6 +355,42 @@ class FcmDryRunMeasureRunnerTest extends UnitTest {
 	}
 
 	@Test
+	@Timeout(20)
+	@DisplayName("measure 단계(전용 풀)에서 한 묶음이 예외를 던지면, 보내는 중인 다른 묶음이 끝난 뒤에 failed 로그를 남긴다")
+	void waitsForRunningBundlesBeforeLoggingFailed() throws Exception {
+		BatchResponse ok = batchResponse(List.of(success()));
+		FirebaseMessagingException exception = mock(FirebaseMessagingException.class);
+		CountDownLatch slowStarted = new CountDownLatch(1);
+		// 풀 스레드는 submit 순서대로 만들어지고 각자 첫 작업을 받으므로 send-1 = index 0, send-2 = index 1이다.
+		// index 0이 예외를 던져야 future를 index 순서로 기다리는 부분이 느린 묶음을 대신 기다려 주지 않는다
+		when(firebaseMessaging.sendEach(anyList(), eq(true))).thenAnswer(invocation -> {
+			String thread = Thread.currentThread().getName();
+			if (thread.equals("fcm-dryrun-send-1")) {
+				assertThat(slowStarted.await(5, TimeUnit.SECONDS)).isTrue();
+				throw exception;
+			}
+			if (thread.equals("fcm-dryrun-send-2")) {
+				slowStarted.countDown();
+				// 풀이 닫힐 때(shutdownNow의 인터럽트)까지 보내는 중으로 머문 뒤 조금 더 끈다. 인터럽트에 끝나지 않는다
+				holdUntilInterruptedThenSleep(10_000, 200);
+			}
+			return ok;
+		});
+
+		run(properties(2, 1, 2, 0, null));
+
+		captureCalls(1 + 2);
+		List<String> messages = appender.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
+		int slowBundle = indexOfFirst(messages, "FCM dry run bundle phase=measure token=fake index=1 ");
+		int failed = indexOfFirst(messages, "FCM dry run measurement failed");
+		assertThat(slowBundle).isNotNegative();
+		assertThat(failed).isGreaterThan(slowBundle);
+		assertThat(messagesContaining("FCM dry run send pool did not terminate")).isEmpty();
+		assertThat(messagesContaining("FCM dry run measurement finished.")).isEmpty();
+		assertThat(phaseSummaries()).containsExactly("warmup");
+	}
+
+	@Test
 	@DisplayName("가짜 토큰은 실제 FCM 토큰 모양이고 매번 다르며, 메시지는 배치와 같은 title/body/type을 담는다")
 	void buildsFakeTokenAndMessageLikeBatch() {
 		String first = FcmDryRunMeasureRunner.fakeToken();
@@ -375,6 +414,39 @@ class FcmDryRunMeasureRunnerTest extends UnitTest {
 		assertThat(FcmDryRunMeasureRunner.throughputPerSec(500, 300_000_000L)).isEqualTo("1666.7");
 		assertThat(FcmDryRunMeasureRunner.throughputPerSec(500, 0L)).isEqualTo("0.0");
 		assertThat(FcmDryRunMeasureRunner.formatErrors(Map.of())).isEqualTo("{}");
+	}
+
+	/** 인터럽트를 받을 때까지(최대 {@code maxWaitMillis}) 기다린 뒤 {@code afterMillis}만큼 더 끈다. 인터럽트 플래그는 끝에 되살린다. */
+	private static void holdUntilInterruptedThenSleep(long maxWaitMillis, long afterMillis) {
+		boolean interrupted = false;
+		long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(maxWaitMillis);
+		while (!interrupted && System.nanoTime() < deadline) {
+			try {
+				Thread.sleep(10);
+			} catch (InterruptedException e) {
+				interrupted = true;
+			}
+		}
+		long afterDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(afterMillis);
+		while (System.nanoTime() < afterDeadline) {
+			try {
+				Thread.sleep(10);
+			} catch (InterruptedException e) {
+				interrupted = true;
+			}
+		}
+		if (interrupted) {
+			Thread.currentThread().interrupt();
+		}
+	}
+
+	private static int indexOfFirst(List<String> messages, String text) {
+		for (int i = 0; i < messages.size(); i++) {
+			if (messages.get(i).contains(text)) {
+				return i;
+			}
+		}
+		return -1;
 	}
 
 	private void run(FcmDryRunProperties properties) {
