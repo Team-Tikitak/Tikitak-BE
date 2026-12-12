@@ -1133,3 +1133,53 @@ bash loadtest/scripts/run-batch-measure.sh --help
 **2026-12-01, 100만 시드 넘겨받기** (#241. 결과 `results/2026-12-01-question-push-rate-retry.md`, 원시 `results/raw/20261201-142750-handover-check.txt`)
 
 다시 시드하지 않고 `refactor-2` 폴더가 띄운 같은 이름의 프로젝트(`tikitak-loadtest-push`)를 이 폴더로 옮겼다. 순서: `refactor-2` 폴더 compose 파일과 그 `.env`로 `config`의 `name`이 `tikitak-loadtest-push`인지 확인 → 그 compose로 `down`(`-v` 없이, 볼륨 유지) → 그 `.env`를 이 폴더 `loadtest/.env`로 복사 → 이 폴더에서 `up -d --wait`(명령·출력은 콘솔 확인, 원시 파일 없음). 그 뒤 postgres 컨테이너의 compose `working_dir` 라벨이 이 폴더의 `loadtest`이고, 받는 사람 1,002,945, 토큰 있는 사람 902,816, 토큰 1,053,803(위 100만 행과 같음), Flyway v26이었다. V27(`notification_batch_run`)은 첫 측정 회차 앱 기동 때 적용됐다.
+
+### 12. 실제 FCM dry run 처리량 측정 (#252)
+
+실제 FCM에 `sendEach(messages, dryRun=true)`(요청 본문 `validate_only: true`)로 500개 묶음을 보내 묶음당 시간과 초당 처리량을 잰다. **기기로 알림은 가지 않는다.** 앱은 `dev,fcm-dryrun` 프로필로 띄우고, 기동 직후 `FcmDryRunMeasureRunner`가 별도 스레드에서 한 번 측정한다(`fcm-dryrun.run-on-startup=true`일 때만). 결정 기록은 [2026-12-09-fcm-dryrun-measure-runner](../docs/decisions/2026-12-09-fcm-dryrun-measure-runner.md), 결과는 [results/2026-12-09-fcm-dryrun-throughput.md](results/2026-12-09-fcm-dryrun-throughput.md).
+
+#### 12-1. 전제
+
+- **dev와 prod는 같은 Firebase 프로젝트다.** 측정 트래픽이 운영 한도(프로젝트 분당 60만)를 함께 쓴다(dry run이 한도에 잡히는지는 미확인). 스크립트는 KST 09:55~10:12(운영 질문 도착 알림 10:03)와 매시 :00/:15/:30/:45 앞뒤 2분을 피해서만 시작한다. 한 회차(20묶음)는 앱 기동을 빼면 수십 초 안에 끝난다(결과 문서).
+- **운영(prod)에서는 실행하지 않는다.** 빈은 `fcm-dryrun & !prod`에서만 등록되고, dryRun은 코드에 `true`로 고정돼 있다.
+- `loadtest/.env`(커밋하지 않음)에 `FIREBASE_CREDENTIALS_BASE64`(서비스 계정 JSON의 base64 한 줄)가 있어야 한다. 비어 있으면 `FirebaseConfig`가 꺼지고 Runner는 `skipped` 로그만 남긴다.
+- **주 측정은 실제 토큰이다.** 가짜 토큰(모두 `UNREGISTERED`)은 묶음당 시간이 실제 토큰의 3배 넘게 걸려 실제 경로를 대신하지 못했다(결과 문서). 가짜 토큰 회차는 기기 영향 없이 "병렬도를 올려도 처리량 상한이 같은지"를 볼 때만 쓴다.
+- 실제 토큰은 `loadtest/.env`의 `FCM_DRYRUN_REAL_TOKEN`을 쓴다. `--with-real-token`이면 compare 단계(가짜1·실제1·가짜1)를, `--real-token-measure`를 더하면 measure·probe 단계도 실제 토큰으로 보낸다. 같은 기기에 보내므로 스크립트가 직전 실제 토큰 회차와 90초 넘게 띄우고, 어느 묶음이든 `QUOTA_EXCEEDED`가 오면 앱이 이후 발송을 멈춘다(`result=quota-stopped`). 로그에는 토큰 앞 6자·뒤 4자만 남고, 스크립트가 끝난 뒤 로그에 토큰 전체가 있으면 지우고 실패로 끝낸다. 토큰 값은 결과 문서·이슈·PR에 쓰지 않는다.
+- DB 데이터는 쓰지 않지만 앱 기동에 Postgres·Redis가 필요하다. 다른 작업 폴더와 겹치지 않게 10-1대로 이 폴더 전용 `LOADTEST_PROJECT`·포트를 쓴다. Prometheus·Grafana는 띄우지 않아도 된다.
+
+#### 12-2. 로컬 실행
+
+```bash
+# 0) 이 폴더 전용 이름인지 확인하고 DB·Redis만 기동
+docker compose -f loadtest/docker-compose.yml config | grep '^name'
+docker compose -f loadtest/docker-compose.yml up -d --wait postgres redis
+
+# 1) jar 빌드 (코드가 바뀌었을 때만)
+./gradlew bootJar
+
+# 2) 측정 (Git Bash). 회차마다 앱을 새로 띄워 첫 호출(warmup)을 따로 잰다
+bash loadtest/scripts/run-fcm-dryrun-measure.sh --label real-c1-1 --bundles 20 --concurrency 1 --probe-count 10 --with-real-token --real-token-measure
+bash loadtest/scripts/run-fcm-dryrun-measure.sh --label real-c4-1 --bundles 20 --concurrency 4 --with-real-token --real-token-measure
+# 가짜 토큰(기기 영향 없음): 병렬도에 따른 상한 확인용
+bash loadtest/scripts/run-fcm-dryrun-measure.sh --label c4-1 --bundles 20 --concurrency 4
+```
+
+결과는 `loadtest/results/raw/<RUN_ID>-fcm-dryrun-<label>-app.log`(앱 로그 전체)와 `-summary.txt`(조건, 결과, `FCM dry run` 줄)다. 로그 줄의 뜻은 다음과 같다.
+
+| 줄 | 뜻 |
+|---|---|
+| `FCM dry run bundle phase=… token=fake\|real index=… elapsedMs=… success=… failure=… errors={…}` | `sendEach` 한 번. `offsetMs`는 그 단계 시작부터 이 묶음 시작까지. `errors`는 `MessagingErrorCode`별 개수(코드 없으면 `UNKNOWN`) |
+| `FCM dry run phase summary phase=… token=… bundles=… messages=… wallMs=… throughputPerSec=…` | 단계 처리량 = 메시지 수 ÷ (첫 묶음 시작 ~ 마지막 묶음 끝) |
+| `phase=warmup` | 기동 뒤 첫 호출(인증 토큰 발급·연결 수립 포함, 추정) |
+| `phase=compare` | 가짜1·실제1·가짜1(`token=` 칸으로 구분). 단계 요약은 `token=mixed` |
+| `FCM dry run measurement stopped: QUOTA_EXCEEDED` | 한도 브레이크. 이후 발송 없음 |
+| `phase=probe` | 토큰 1개짜리 순차 호출. 요청 1건 왕복의 하한 |
+
+#### 12-3. dev 서버 실행 (PR 머지 뒤, 사람이 GitOps 수정)
+
+dev 서버는 develop push로만 배포된다(`.github/workflows/cd.yml`). Runner가 develop에 들어간 뒤에 한다.
+
+1. GitOps `apps/tikitak-be/dev/docker-compose.yaml`의 app `environment`에서 `SPRING_PROFILES_ACTIVE: dev`를 `dev,fcm-dryrun`으로 바꾸고 `FCM_DRYRUN_RUN_ON_STARTUP: "true"`를 추가한다. 필요하면 `FCM_DRYRUN_CONCURRENCY`, `FCM_DRYRUN_BUNDLES`, `FCM_DRYRUN_PROBE_COUNT`도 넣는다. 실제 토큰(`FCM_DRYRUN_REAL_TOKEN`)은 GitOps 저장소에 평문으로 넣지 않는다. dev에서 실제 토큰을 쓸지(Komodo 변수처럼 평문이 남지 않는 방법)는 dev 측정 때 사람이 정한다.
+2. 12-1의 시각 구간을 피해 Komodo에서 재배포한다. 앱이 뜨면 측정이 한 번 돌고 Komodo 로그에 `FCM dry run` 줄이 남는다. 그 줄을 `loadtest/results/raw/`에 저장한다.
+3. 동시 1과 동시 4를 각각 재려면 `FCM_DRYRUN_CONCURRENCY`를 바꿔 재배포한다.
+4. **끝나면 1번에서 바꾼 줄을 되돌린다.** CD는 이미지 태그만 바꾸므로, 되돌리지 않으면 재시작할 때마다 측정이 다시 돈다.
