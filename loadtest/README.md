@@ -1179,7 +1179,7 @@ bash loadtest/scripts/run-fcm-dryrun-measure.sh --label c4-1 --bundles 20 --conc
 
 dev 서버는 develop push로만 배포된다(`.github/workflows/cd.yml`). Runner가 develop에 들어간 뒤에 한다.
 
-1. GitOps `apps/tikitak-be/dev/docker-compose.yaml`의 app `environment`에서 `SPRING_PROFILES_ACTIVE: dev`를 `dev,fcm-dryrun`으로 바꾸고 `FCM_DRYRUN_RUN_ON_STARTUP: "true"`를 추가한다. 필요하면 `FCM_DRYRUN_CONCURRENCY`, `FCM_DRYRUN_BUNDLES`, `FCM_DRYRUN_PROBE_COUNT`도 넣는다. 실제 토큰(`FCM_DRYRUN_REAL_TOKEN`)은 GitOps 저장소에 평문으로 넣지 않는다. dev에서 실제 토큰을 쓸지(Komodo 변수처럼 평문이 남지 않는 방법)는 dev 측정 때 사람이 정한다.
-2. 12-1의 시각 구간을 피해 Komodo에서 재배포한다. 앱이 뜨면 측정이 한 번 돌고 Komodo 로그에 `FCM dry run` 줄이 남는다. 그 줄을 `loadtest/results/raw/`에 저장한다.
+1. GitOps `apps/tikitak-be/dev/docker-compose.yaml`의 app `environment`에서 `SPRING_PROFILES_ACTIVE: dev`를 `dev,fcm-dryrun`으로 바꾸고 `FCM_DRYRUN_RUN_ON_STARTUP: "true"`를 추가한다. 필요하면 `FCM_DRYRUN_CONCURRENCY`, `FCM_DRYRUN_BUNDLES`, `FCM_DRYRUN_PROBE_COUNT`도 넣는다. 실제 토큰(`FCM_DRYRUN_REAL_TOKEN`)은 GitOps 저장소에 평문으로 넣지 않는다. 실제 토큰으로 재려면 Komodo 스택 변수에 `FCM_DRYRUN_REAL_TOKEN`을 넣고, GitOps에는 `FCM_DRYRUN_REAL_TOKEN: ${FCM_DRYRUN_REAL_TOKEN}`와 `FCM_DRYRUN_REAL_TOKEN_MEASURE: "true"`만 둔다(2026-12-12 #252 dev 측정 방식). 가짜 토큰만으로 잰 값은 처리량 판정에 쓰지 않는다.
+2. 12-1의 시각 구간을 피해 Komodo에서 재배포한다. dev Runner에는 로컬 스크립트의 시각 검사가 없으므로 사람이 시각을 고른다. 앱이 뜨면 측정이 한 번 돌고 Komodo 로그에 `FCM dry run` 줄이 남는다. 그 줄을 `loadtest/results/raw/`에 저장한다.
 3. 동시 1과 동시 4를 각각 재려면 `FCM_DRYRUN_CONCURRENCY`를 바꿔 재배포한다.
-4. **끝나면 1번에서 바꾼 줄을 되돌린다.** CD는 이미지 태그만 바꾸므로, 되돌리지 않으면 재시작할 때마다 측정이 다시 돈다.
+4. **끝나면 1번에서 바꾼 줄을 되돌리고, Komodo 스택 변수의 실제 토큰도 지운다.** CD는 이미지 태그만 바꾸므로, 되돌리지 않으면 재시작할 때마다 측정이 다시 돈다.
