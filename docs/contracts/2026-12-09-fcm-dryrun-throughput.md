@@ -2,7 +2,7 @@
 
 - **관련 이슈**: #252 (상위 #235 ⑤, Epic #236)
 - **브랜치**: `Test/#252-fcm-dry-run-throughput` (origin/develop be8b962 기준. Orca 브랜치에서 이름 변경 완료)
-- **상태**: PR-A 완료 (2026-12-09, PR #253). dev 서버 측정과 목표 (2) 판정은 PR-B에서 한다
+- **상태**: 완료 (PR-A 2026-12-09 PR #253, PR-B 2026-12-12 PR #256)
 
 ## 목표
 실제 FCM에 `sendEach(messages, dryRun=true)`로 500개 묶음을 보내는 측정 실행기를 앱에 둡니다. 측정 대상은 묶음당 시간, 초당 처리량, 첫 호출과 이후 호출의 차이입니다.
@@ -139,7 +139,14 @@
 - dryRun 요청이 프로젝트 분당 60만·기기당 분당 240 한도에 잡히는지 미확인. 결정 변경 뒤 실제 토큰 회차 하나는 같은 기기에 measure 20×500 + compare 500 + probe 10건을 보냄. 기기 한도에 잡힌다면 그 기기 푸시가 잠깐 제한될 수 있음(가설). 완화: `QUOTA_EXCEEDED` 브레이크, 실제 토큰 회차 사이 90초 이상(스크립트 `MIN_REAL_GAP`). 동시 4에서는 브레이크가 걸린 뒤에도 이미 시작한 묶음(최대 3개)은 끝까지 감(verifier 지적).
 - dryRun 왕복 시간이 실제 발송과 같은지 미확인(이슈의 가정 그대로).
 - `!prod` 보호는 운영 `SPRING_PROFILES_ACTIVE`에 `prod`가 있다는 전제(`2026-11-24-push-sender-loadtest-selection.md:56`, 미확인). 운영에서는 `fcm-dryrun`을 켜지 않고, dryRun 고정과 `run-on-startup` 플래그가 실제 안전장치.
-- 로컬 PC 결과는 운영 서버 네트워크를 대표하지 않음.
+- 로컬 PC 결과는 운영 서버 네트워크를 대표하지 않음. (PR-B) dev 서버도 운영 서버 네트워크를 대표하지 않음(미확인).
+
+## PR-B 결과 (2026-12-12)
+- dev 서버 3회(가짜 동시 1, 실제 동시 1, 실제 동시 4)를 쟀다. 사람이 GitOps(`89b45db`, `b16c553`, `a0e9d4b`)와 Komodo 스택 변수(실제 토큰)를 바꿔 재배포했고, 로그는 Komodo 화면에서 복사했다.
+- 실제 토큰 초당 1,064.2(동시 1)·1,193.4(동시 4). 100만 토큰 994.2초·887.5초로 **목표 (2) 미달**. 결과: `loadtest/results/2026-12-12-fcm-dryrun-throughput-dev.md`.
+- PR-B 범위: dev 결과 문서(새 파일), 로컬 결과 문서·결정 기록 3개와 색인(`docs/decisions/README.md`)·이전 결과 문서의 판정 문구, `loadtest/README.md` 12-3절, 이 계약. 코드 변경 없음.
+- 실제 동시 1 회차는 measure·compare 전체가 :30 앞뒤 2분 회피 구간(15:28~15:32) 안이었다(dev Runner에는 시각 검사가 없음). 영향은 미확인.
+- 후속 이슈 #255(SDK 실행기·연결 수 조정)를 만들었다. HTTP 연결 풀도 FCM 서버당 100이라 실행기와 함께 조정해야 할 수 있다(미확인).
 
 ## 참고
 - 조사: javap(firebase-admin 9.4.3) `sendEach(List, boolean)`, 메시지마다 SDK 실행기 제출·동기 HTTP, `ThreadPoolExecutor(100,100,60s)` + `allowCoreThreadTimeOut(true)`, `ApacheHttp2Transport`(경로당 연결 100, 스트림 100), 503 재시도 최대 4회(`fromApp` 기본값 고정)

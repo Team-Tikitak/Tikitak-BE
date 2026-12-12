@@ -48,7 +48,8 @@
 - 운영 발송 경로(`FcmPushSender`, 배치, 리스너)와 `loadtest` 프로필은 바뀌지 않는다.
 - dev 서버에서 재려면 사람이 GitOps `apps/tikitak-be/dev/docker-compose.yaml`의 `SPRING_PROFILES_ACTIVE`에 `fcm-dryrun`을 더하고 `FCM_DRYRUN_RUN_ON_STARTUP: "true"`를 추가한 뒤, 측정이 끝나면 되돌린다. 되돌리지 않으면 재시작할 때마다 측정이 다시 돈다.
 - 측정이 같은 JVM의 SDK 실행기(100 스레드)를 쓴다. dev 서버에서 리스너 알림과 겹치면 서로 영향을 준다(측정 시각을 짧게 잡는다).
-- 측정 결과(로컬 PC): [loadtest/results/2026-12-09-fcm-dryrun-throughput.md](../../loadtest/results/2026-12-09-fcm-dryrun-throughput.md). 실제 토큰 1건 왕복 약 59ms, 초당 약 1,276(병렬도 1)·1,434(병렬도 4)로 병렬도를 올려도 상한이 거의 같다. 100만 토큰 약 12~14분, 목표 (2) 로컬 기준 미달(잠정). 실행기 크기 조정 후속 이슈 후보.
+- 측정 결과(로컬 PC): [loadtest/results/2026-12-09-fcm-dryrun-throughput.md](../../loadtest/results/2026-12-09-fcm-dryrun-throughput.md). 실제 토큰 1건 왕복 약 59ms, 초당 약 1,276(병렬도 1)·1,434(병렬도 4)로 병렬도를 올려도 상한이 거의 같다. 100만 토큰 약 12~14분, 목표 (2) 로컬 기준 미달(잠정). 실행기 크기 조정 후속 이슈 후보(→ #255).
+- 측정 결과(dev 서버, #252 PR-B): [loadtest/results/2026-12-12-fcm-dryrun-throughput-dev.md](../../loadtest/results/2026-12-12-fcm-dryrun-throughput-dev.md). 실제 토큰 초당 약 1,064(병렬도 1)·1,193(병렬도 4), 처리량은 로컬보다 약 17% 낮고, 묶음 중앙값은 458.5ms(로컬 약 375ms)다. 100만 토큰 약 14.8~16.6분으로 **목표 (2) 미달**. 실제 토큰은 Komodo 스택 변수로 넣고 GitOps에는 `${FCM_DRYRUN_REAL_TOKEN}` 참조만 두었다.
 
 ## 남은 리스크 / 미확인
 - dry run(`validate_only`) 요청이 프로젝트 분당 60만·기기당 분당 240 한도에 잡히는지 미확인.

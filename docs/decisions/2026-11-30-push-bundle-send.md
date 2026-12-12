@@ -41,7 +41,7 @@
 ## 트레이드오프 / 남은 리스크
 - 길이가 같고 순서만 어긋나면 감지하지 못한다. 실제 SDK는 `ApiFutures.allAsList`로 입력 순서를 지킨다([2026-11-24-push-sender-interface](2026-11-24-push-sender-interface.md) javap).
 - 묶음 하나가 예외로 끝나면 최대 수백 명이 함께 failure로 세진다. 재시도는 #241에서 다룬다.
-- 실제 FCM에서 `sendEach` 500건의 벽시계 시간은 **미확인**이다. (#252 갱신: 로컬 PC에서 dry run으로 잰 값은 실제 토큰 동시 1 기준 353~552ms, 중앙값 약 375ms다(같은 토큰 반복). 로컬 PC 실측(#252, dry run)은 [loadtest/results/2026-12-09-fcm-dryrun-throughput.md](../../loadtest/results/2026-12-09-fcm-dryrun-throughput.md). dev 서버 값은 #252 PR-B)
+- 실제 FCM에서 `sendEach` 500건의 벽시계 시간은 **미확인**이다. (#252 갱신: 로컬 PC에서 dry run으로 잰 값은 실제 토큰 동시 1 기준 353~552ms, 중앙값 약 375ms다(같은 토큰 반복). 로컬 PC 실측(#252, dry run)은 [loadtest/results/2026-12-09-fcm-dryrun-throughput.md](../../loadtest/results/2026-12-09-fcm-dryrun-throughput.md). dev 서버에서 잰 값은 중앙값 458.5ms(420~592ms, [loadtest/results/2026-12-12-fcm-dryrun-throughput-dev.md](../../loadtest/results/2026-12-12-fcm-dryrun-throughput-dev.md)))
   - `FirebaseConfig`가 SDK 기본 실행기를 쓰는 것은 확인했다(2026-12-01). `buildOptions`가 `setThreadManager`를 부르지 않고(코드), firebase-admin 9.4.3 `FirebaseOptions` 생성자는 빌더의 값이 null이면 `FirebaseThreadManagers.DEFAULT_THREAD_MANAGER`를 넣는다(javap). 기본 실행기는 `ThreadPoolExecutor(100, 100, 60초)`다(`FirebaseThreadManagers$DefaultThreadManager` javap).
   - `sendEach`가 메시지마다 이 실행기로 요청을 보낸다는 것은 조사 단계 javap 기준이고 이번에 다시 보지 않았다. (#252에서 javap로 다시 확인, 2026-12-09: `sendEachOpAsync`가 메시지마다 `callAsync` → `FirebaseApp.submit` → 기본 실행기에 작업을 넘기고, 작업마다 `FirebaseMessagingClient.send(message, dryRun)`을 동기로 부른다)
 - 회원당 토큰 수 상한은 코드에 없다(`MemberDeviceTokenRepository`, `DeviceTokenService` grep). 토큰이 500개를 넘는 회원이 생기면 그 회원만 담긴 묶음이 IAE를 받고 그 회원 1명이 failure로 세진다.
