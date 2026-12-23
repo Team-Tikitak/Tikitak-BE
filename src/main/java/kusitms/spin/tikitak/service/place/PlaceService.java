@@ -27,7 +27,7 @@ import java.util.List;
 @Transactional(readOnly = true)
 public class PlaceService {
 
-	private static final String KAKAO_KEYWORD_SEARCH_URI = "https://dapi.kakao.com/v2/local/search/keyword.json";
+	private static final String KAKAO_KEYWORD_SEARCH_PATH = "/v2/local/search/keyword.json";
 
 	private final KakaoMapProperties kakaoMapProperties;
 	private final ObjectMapper objectMapper;
@@ -56,7 +56,7 @@ public class PlaceService {
 	}
 
 	private URI buildUri(String query, String longitude, String latitude, Integer radius, Integer page, Integer size) {
-		UriComponentsBuilder builder = UriComponentsBuilder.fromUriString(KAKAO_KEYWORD_SEARCH_URI)
+		UriComponentsBuilder builder = UriComponentsBuilder.fromUriString(kakaoMapProperties.baseUrl() + KAKAO_KEYWORD_SEARCH_PATH)
 				.queryParam("query", query);
 
 		if (longitude != null && latitude != null) {
