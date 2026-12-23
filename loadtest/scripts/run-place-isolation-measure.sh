@@ -10,6 +10,7 @@
 #   조건: C0 C1 D100 D1000 D3000 D4500 F5XX FHANG FREFUSE (아래 CONDITION_TABLE)
 #
 # 순서
+#   0) PC 공용 잠금(measure-lock.sh)을 잡고 이 스크립트를 그 안에서 다시 실행한다. 아래는 모두 잠금 안이다
 #   1) 가짜 카카오 제어 포트 확인, C1(ok)로 둔다(웜업 동안 C1)
 #   2) run-measure.sh place <조건>: 잠금 → 웜업(read-api-baseline.js mixed 비중) → 남은 요청 대기
 #      → PRE hook(이 스크립트 --hook-pre):
@@ -203,6 +204,12 @@ if ! [[ "${FIXED_RATE:-}" =~ ^[1-9][0-9]*$ ]]; then
 	exit 2
 fi
 export FIXED_RATE
+# 가짜 카카오 모드를 바꾸기 전에 PC 공용 잠금을 잡는다. 잠금 밖에서 모드를 바꾸면, 잠금을 기다리는 두 번째 실행이
+# 다른 실행의 측정 중 조건을 ok로 되돌린다. 중첩이면 measure-lock.sh가 다시 잡지 않고 바로 실행한다(run-measure.sh와 같은 방식).
+if [ "${_PLACE_ISOLATION_IN_LOCK:-}" != 1 ]; then
+	_PLACE_ISOLATION_IN_LOCK=1 exec bash "$ROOT/loadtest/scripts/measure-lock.sh" bash "$SELF" "$@"
+fi
+unset _PLACE_ISOLATION_IN_LOCK
 fk_require_running || exit 1
 fk_set_mode ok > /dev/null || exit 1
 

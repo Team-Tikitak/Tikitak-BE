@@ -1291,8 +1291,8 @@ bash loadtest/scripts/measure-lock.sh bash -c '
 
 래퍼가 하는 일(순서):
 
-1. 가짜 카카오 제어 포트 확인, C1(ok)로 둔다. 웜업 동안 C1이다
-2. `run-measure.sh place <조건>`(8-4)을 `K6_SCRIPT=loadtest/k6/place-search-isolation.js`와 hook으로 부른다: 잠금 → 웜업(read-api-baseline.js mixed 비중 2분, 8-0) → 남은 요청 대기 →
+1. PC 공용 잠금(10-4)을 잡는다. 아래는 모두 잠금 안이라, 잠금을 기다리는 다른 실행이 측정 중인 가짜 카카오 조건을 바꾸지 않는다. 가짜 카카오 제어 포트 확인, C1(ok)로 둔다. 웜업 동안 C1이다
+2. `run-measure.sh place <조건>`(8-4)을 `K6_SCRIPT=loadtest/k6/place-search-isolation.js`와 hook으로 부른다: (1에서 잡은 잠금 안이라 다시 잡지 않는다) 웜업(read-api-baseline.js mixed 비중 2분, 8-0) → 남은 요청 대기 →
    **PRE hook**: (a) 실제 카카오 보호 — C1에서 `k6/place-search-probe.js`로 장소 검색 1건을 보내 가짜 카카오 `ok` `received`가 정확히 1 늘었고 응답이 200인지 본다. 아니면 hook이 실패해 측정 k6를 돌리지 않고 멈춘다(종료 코드 1). (b) 조건 모드로 바꾸고 가짜 카카오 통계를 0으로 →
    `pg_stat_statements` reset → Hikari 샘플러 → 측정 k6 → 샘플러 종료 →
    **POST hook**: 가짜 카카오 통계 저장, 단계별 dropped 집계 → `pg_stat_statements` 덤프 → 단계별 Hikari active/pending 최대값
