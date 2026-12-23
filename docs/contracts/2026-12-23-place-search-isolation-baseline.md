@@ -31,13 +31,13 @@
 |---|---|
 | C0 | 장소 검색 없음(고정 부하만, 같은 시간) |
 | C1 | 즉시 정상 응답 |
-| D100 / D1000 / D3000 / D5000 | 0.1 / 1 / 3 / 5초 뒤 정상 응답 |
+| D100 / D1000 / D3000 / D4500 | 0.1 / 1 / 3 / 4.5초 뒤 정상 응답 (D5000에서 바꿈. 아래 6 스모크) |
 | F5XX | 즉시 HTTP 500 |
 | FHANG | 연결을 받고 응답하지 않음(앱의 요청 타임아웃 5초로 끝남) |
 | FREFUSE | API 포트를 닫음(연결 거부) |
 
 - k6 시나리오 두 개를 동시에 돌린다.
-  - `fixed`: mixed 비중(read-api-baseline.js와 같은 8종), 30 RPS 고정, 전 구간.
+  - `fixed`: mixed 비중(read-api-baseline.js와 같은 8종), `FIXED_RATE` RPS 고정(결정 5. 2026-12-23 측정은 240), 전 구간.
   - `place`: 장소 검색만, RPS 1 → 2 → 5 → 10 → 20 → 40. 단계 2분, 전환 10초. 요청마다 단계 태그를 붙인다.
 - 판정은 단계별로 한다. **고정 부하 API 중 하나라도** p95 > 300ms 또는 실패율 ≥ 1%이거나 `fixed`의 dropped_iterations > 0이면 그 단계를 불합격으로 본다. 조건별로 "처음 불합격한 장소 검색 RPS"를 표로 낸다.
 - 측정 전 웜업은 README 8-0 규칙(mixed 비중 2분)을 따르고, 웜업 동안 가짜 카카오는 C1 상태로 둔다.
@@ -45,8 +45,8 @@
 
 ### 측정 전에 계산해 둔 예상치 (추정, 측정으로 확인)
 - 고정 부하가 30 RPS라면 평균 커넥션 점유 ≈ 30 × 요청당 2회 × 약 51ms ≈ 3개(#232 7-4의 점유 시간으로 계산. 다른 PC 값이라 이 PC의 ramp 결과로 다시 계산한다). 아래 숫자는 남는 커넥션을 약 7개로 놓은 예다.
-- 장소 검색이 카카오 지연 d초 동안 커넥션 1개를 잡는다면, Hikari가 차는 장소 검색 RPS ≈ 7 / d: D5000 약 1.4, D3000 약 2.3, D1000 약 7, D100 약 70(단계 밖).
-- Tomcat 스레드(기본 200)가 차는 RPS ≈ 200 / d: D5000 약 40. 트랜잭션을 분리해도 이 한계는 남으므로 두 한계를 결과 문서에서 구분한다.
+- 장소 검색이 카카오 지연 d초 동안 커넥션 1개를 잡는다면, Hikari가 차는 장소 검색 RPS ≈ 7 / d: D4500 약 1.6, D3000 약 2.3, D1000 약 7, D100 약 70(단계 밖).
+- Tomcat 스레드(기본 200)가 차는 RPS ≈ 200 / d: D4500 약 44. 트랜잭션을 분리해도 이 한계는 남으므로 두 한계를 결과 문서에서 구분한다.
 - 커넥션을 못 얻은 요청은 Hikari `connectionTimeout`(기본 30초)까지 기다린다. 조회 API는 실패율보다 p95가 먼저 무너질 것으로 본다.
 
 ## 범위: 건드려도 되는 파일
@@ -85,7 +85,8 @@
      - 단계별 dropped는 k6 요약에 단계 태그가 없어 POST hook이 `-k6-metrics.csv.gz`에서 센다(`-dropped-by-stage.csv`). 장소 검색 요약은 outcome 6분류까지만 넣고, 정확한 status·code 분포는 같은 CSV에서 센다.
      - `FIXED_RATE`는 기본값 없이 필수(결정 5대로 상한 ramp 뒤 정한다).
    - **실제 카카오 보호**: 측정 k6 전에(위 "구현에서 정한 것") 장소 검색 1건을 보내 가짜 카카오 `received`가 1 늘었는지 확인하고, 아니면 k6를 돌리지 않고 멈춘다.
-6. **스모크(본 측정 전)**: D5000에서 장소 검색 1건을 보내고, 그 5초 동안 Hikari active가 1 오르는지 본다. `HttpClient` 기본 HTTP/2가 `http://`에 보내는 `Upgrade: h2c` 요청을 가짜 서버가 HTTP/1.1로 정상 응답하는지도 여기서 본다.
+6. **스모크(본 측정 전)**: 5초 지연에서 장소 검색 1건을 보내고, 그동안 Hikari active가 1 오르는지 본다. `HttpClient` 기본 HTTP/2가 `http://`에 보내는 `Upgrade: h2c` 요청을 가짜 서버가 HTTP/1.1로 정상 응답하는지도 여기서 본다.
+   - 결과(2026-12-23): 대기 중 active 1·Tomcat busy 1, 끝나고 0. 응답은 5033ms에 500 PLACE001이었다(앱 요청 타임아웃 5초가 먼저 끊음). 5초 지연은 FHANG과 같은 조건이 되므로 사람 승인으로 D5000을 D4500(타임아웃 직전 정상 응답)으로 바꿨다. h2c: 앞서 probe(지연 없음)가 200으로 응답해 가짜 서버가 정상 처리함을 확인했다.
 7. **측정과 결과 문서**: 위 "측정 설계". 결과 문서에 조건별 표(처음 불합격 RPS, 단계별 p95·실패율, 장소 검색 응답 시간·상태 분포, Hikari active/pending/acquire, Tomcat busy, 가짜 카카오 받은 요청 수), 커넥션 점유 여부 판정, 개선 후보(후속 이슈)를 적는다.
 
 ## 의도된 동작 변경
@@ -93,23 +94,23 @@
 - `.env.example`의 mbeanregistry는 loadtest 환경에만 적용된다. 이후 loadtest 측정에도 켜지므로 README 고정 환경값 표에 추가하고, 오버헤드는 미확인으로 적는다.
 
 ## 완료 조건
-- [ ] `./gradlew test`, `./gradlew spotlessCheck` 통과
-- [ ] `PlaceServiceTest`: 로컬 `HttpServer`(JDK)를 `baseUrl`로 줘서 경로가 `/v2/local/search/keyword.json`이고, `query`·`x`·`y`·`radius`·`page`·`size`와 `Authorization: KakaoAK <키>`가 그대로 가는지 확인. 2xx가 아니면 `PLACE001`.
-- [ ] `KakaoMapProperties`의 `@DefaultValue`와 `application.yaml` 기본값이 둘 다 문자 단위로 `https://dapi.kakao.com`
-- [ ] `PlaceService`에 `@Transactional(readOnly = true)`·타임아웃 값이 그대로 남아 있음(개선을 섞지 않음)
-- [ ] 가짜 서버: 모드 5종 각각에서 `curl`로 기대 동작(지연 시간, 500, 무응답, 연결 거부)과 `/__stats` 증가를 확인한 기록이 결과 문서에 있음
-- [ ] read-api-baseline.js를 공용 코드 추출 후 `MODE=mixed DURATION=10s`로 돌려 요청 비중·상태가 추출 전과 같음
-- [ ] `run-measure.sh`를 새 env 없이 실행하면 확장 전과 같은 명령이 같은 순서로 실행됨(diff 검토 + 측정 세션에서 `DURATION=10s solo map_pins` 1회)
-- [ ] 가짜 서버 모듈 분리 뒤 모드 5종 `curl` 확인을 다시 통과함(분리 전 출력과 같은 결과)
-- [ ] 스모크 결과(Hikari active 변화, h2c 응답)가 결과 문서에 있음
-- [ ] 9조건 측정 결과와 위 판정 표가 결과 문서에 있고, 모든 수치에 원시 파일 이름이 붙어 있음
-- [ ] 개선 후보가 후속 이슈로 나눌 수 있는 단위로 정리돼 있음
+- [x] `./gradlew test`, `./gradlew spotlessCheck` 통과
+- [x] `PlaceServiceTest`: 로컬 `HttpServer`(JDK)를 `baseUrl`로 줘서 경로가 `/v2/local/search/keyword.json`이고, `query`·`x`·`y`·`radius`·`page`·`size`와 `Authorization: KakaoAK <키>`가 그대로 가는지 확인. 2xx가 아니면 `PLACE001`.
+- [x] `KakaoMapProperties`의 `@DefaultValue`와 `application.yaml` 기본값이 둘 다 문자 단위로 `https://dapi.kakao.com`
+- [x] `PlaceService`에 `@Transactional(readOnly = true)`·타임아웃 값이 그대로 남아 있음(개선을 섞지 않음)
+- [x] 가짜 서버: 모드 5종 각각에서 `curl`로 기대 동작(지연 시간, 500, 무응답, 연결 거부)과 `/__stats` 증가를 확인한 기록이 결과 문서에 있음
+- [x] read-api-baseline.js를 공용 코드 추출 후 `MODE=mixed DURATION=10s`로 돌려 요청 비중·상태가 추출 전과 같음
+- [x] `run-measure.sh`를 새 env 없이 실행하면 확장 전과 같은 명령이 같은 순서로 실행됨(diff 검토 + 측정 세션에서 `DURATION=10s solo map_pins` 1회)
+- [x] 가짜 서버 모듈 분리 뒤 모드 5종 `curl` 확인을 다시 통과함(분리 전 출력과 같은 결과)
+- [x] 스모크 결과(Hikari active 변화, h2c 응답)가 결과 문서에 있음
+- [x] 9조건 측정 결과와 위 판정 표가 결과 문서에 있고, 모든 수치에 원시 파일 이름이 붙어 있음
+- [x] 개선 후보가 후속 이슈로 나눌 수 있는 단위로 정리돼 있음
 
 ## 커밋 구성
 1. `kakao.map.base-url` 설정 분리 + `PlaceServiceTest`
 2. 가짜 카카오 서버 + `.env.example`(base-url, mbeanregistry) + 샘플러 열 추가
 3. k6 시나리오(+ 공용 코드 추출) + 측정 래퍼(+ `run-measure.sh` 확장점, `lib/fake-kakao.sh`) + README 13절(+ `-hikari.csv` 열 설명 갱신)
-4. 결과 문서 (+ lessons-log)
+4. 결과 문서 + D4500 조건 변경(계약·래퍼·README). lessons-log는 남기지 않는다(2026-12-23 사람 결정)
 
 ## 하지 말 것
 - **실제 카카오 API에 부하를 주지 않는다.** `KAKAO_MAP_REST_API_KEY`에 실제 키를 넣지 않는다.

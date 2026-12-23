@@ -7,7 +7,7 @@
 #
 # 사용 (가짜 카카오 서버와 앱이 떠 있어야 한다. README 13)
 #   FIXED_RATE=30 bash loadtest/scripts/run-place-isolation-measure.sh <조건>
-#   조건: C0 C1 D100 D1000 D3000 D5000 F5XX FHANG FREFUSE (아래 CONDITION_TABLE)
+#   조건: C0 C1 D100 D1000 D3000 D4500 F5XX FHANG FREFUSE (아래 CONDITION_TABLE)
 #
 # 순서
 #   1) 가짜 카카오 제어 포트 확인, C1(ok)로 둔다(웜업 동안 C1)
@@ -49,7 +49,7 @@ CONDITION_TABLE=(
 	"D100    delay   100    on"
 	"D1000   delay   1000   on"
 	"D3000   delay   3000   on"
-	"D5000   delay   5000   on"
+	"D4500   delay   4500   on"
 	"F5XX    status  500    on"
 	"FHANG   hang    -      on"
 	"FREFUSE refuse  -      on"

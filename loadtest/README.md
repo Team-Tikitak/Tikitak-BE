@@ -1197,7 +1197,7 @@ dev 서버는 develop push로만 배포된다(`.github/workflows/cd.yml`). Runne
 
 ### 13. 장소 검색 격리 측정 (#250)
 
-카카오 장소 검색이 느려지거나 실패할 때, 장소 검색과 무관한 조회 API(#232 mixed 8종)가 느려지는지 잰다. 장소 검색이 카카오를 기다리는 동안 DB 커넥션을 잡는지도 본다. 계약: [docs/contracts/2026-12-23-place-search-isolation-baseline.md](../docs/contracts/2026-12-23-place-search-isolation-baseline.md). 결과 문서는 측정 뒤 `results/`에 추가한다.
+카카오 장소 검색이 느려지거나 실패할 때, 장소 검색과 무관한 조회 API(#232 mixed 8종)가 느려지는지 잰다. 장소 검색이 카카오를 기다리는 동안 DB 커넥션을 잡는지도 본다. 계약: [docs/contracts/2026-12-23-place-search-isolation-baseline.md](../docs/contracts/2026-12-23-place-search-isolation-baseline.md). 결과: [results/2026-12-23-place-search-isolation-baseline.md](results/2026-12-23-place-search-isolation-baseline.md).
 
 **실제 카카오 API에 요청하지 않는다.** 앱은 `loadtest/.env`의 `KAKAO_MAP_BASE_URL=http://localhost:58080`(가짜 카카오 서버)으로 장소 검색을 보내고, `KAKAO_MAP_REST_API_KEY`는 가짜 값이다. 래퍼는 측정 k6 전에 장소 검색 1건을 보내 가짜 서버가 받았는지 확인하고, 받지 않았으면 멈춘다(13-5).
 
@@ -1246,7 +1246,7 @@ fk_set_mode ok                     # C1로 되돌림
 |---|---|---|
 | C0 | ok | 없음(`PLACE_OFF=1`). 고정 부하만 같은 시간 |
 | C1 | ok (즉시 정상 응답) | 있음 |
-| D100 / D1000 / D3000 / D5000 | delay 100 / 1000 / 3000 / 5000ms 뒤 정상 응답 | 있음 |
+| D100 / D1000 / D3000 / D4500 | delay 100 / 1000 / 3000 / 4500ms 뒤 정상 응답(4500은 앱 요청 타임아웃 5초 바로 아래. 5000이면 타임아웃으로 끝나 FHANG과 같아진다) | 있음 |
 | F5XX | status 500 | 있음 |
 | FHANG | hang (응답하지 않음. 앱의 요청 타임아웃 5초로 끝난다) | 있음 |
 | FREFUSE | refuse (API 포트를 닫음. 연결 거부) | 있음 |
@@ -1282,7 +1282,7 @@ PICK=member BIG_TEAM_RATIO=0 HEAVY_COMMENT_RATIO=0 FIXED_RATE=60 bash loadtest/s
 # 9조건을 잠금 한 번 안에서 연달아. C0을 같은 앱 기동에서 먼저 재서 비교 기준으로 쓴다(#232에서 회차마다 p95가 3배까지 달랐다)
 bash loadtest/scripts/measure-lock.sh bash -c '
   export PICK=member BIG_TEAM_RATIO=0 HEAVY_COMMENT_RATIO=0 FIXED_RATE=60
-  for c in C0 C1 D100 D1000 D3000 D5000 F5XX FHANG FREFUSE; do
+  for c in C0 C1 D100 D1000 D3000 D4500 F5XX FHANG FREFUSE; do
     bash loadtest/scripts/run-place-isolation-measure.sh "$c"; rc=$?
     echo "== $c exit $rc"
     [ "$rc" -eq 1 ] || [ "$rc" -eq 2 ] && break   # 1: 보호 확인·hook·웜업 대기 실패, 2: 사용법·앱 응답 없음
