@@ -20,6 +20,10 @@
    - #232의 상한(50 RPS, [2026-11-28-growth-baseline.md](../../loadtest/results/2026-11-28-growth-baseline.md) 요약)은 다른 PC(i7-8565U, Docker 8 CPU)에서 잰 값이라 그대로 쓰지 않는다. 이 PC는 Intel Core Ultra 5 125H(논리 18), 메모리 15,964MB이고, 2026-12-23 시점 Docker는 `.wslconfig` 때문에 CPU 2·메모리 4GB였다(`docker info`).
    - 그래서 시드 뒤 장소 검색 없이 `run-measure.sh ramp`(기본 단계 25/50/100/200/400)를 한 번 돌려 상한을 정하고, 고정 부하 RPS는 그 60%를 10 단위로 내린 값으로 한다. 결과 문서에 근거를 적는다.
 6. **장소 검색 시간 상한**은 이번 결과를 보고 결과 문서에서 제안만 한다(이슈 본문).
+7. **유지보수 원칙 (2026-12-23 사람 지시: 추상화를 적극적으로 써서 파일을 관리한다)**
+   - 새로 만드는 코드는 역할별 모듈로 나눈다. 파일 하나에 여러 역할(고정 데이터, 상태, 서버, 유틸)을 몰아 두지 않는다.
+   - 기존 측정 도구와 겹치는 기능은 복사하지 않고 재사용한다. 재사용을 위해 기존 파일을 고칠 때는 **기본 동작이 그대로**인 확장점(env, hook)만 더한다.
+   - 기존 스크립트끼리 이미 중복된 함수(`env_file_value`, `normalize_dir` 등, run-measure·run-batch-measure·run-fcm-dryrun-measure)는 이번에 고치지 않는다. 그 측정들을 다시 검증해야 해서 범위가 커진다. 결과 문서의 후속 이슈 후보에 적는다.
 
 ## 측정 설계
 
@@ -53,7 +57,8 @@
 - `loadtest/fake-kakao/` (신규)
 - `loadtest/k6/place-search-isolation.js` (신규), `loadtest/k6/lib/` (신규, 아래 공용 코드 추출 시)
 - `loadtest/k6/read-api-baseline.js` (공용 코드를 `lib/`로 옮기는 것만. 요청 구성·비중·옵션은 그대로)
-- `loadtest/scripts/run-place-isolation-measure.sh` (신규), `loadtest/scripts/hikari-sampler.sh` (열을 **뒤에만** 추가)
+- `loadtest/scripts/run-place-isolation-measure.sh` (신규), `loadtest/scripts/lib/fake-kakao.sh` (신규, 가짜 서버 제어 함수), `loadtest/scripts/hikari-sampler.sh` (열을 **뒤에만** 추가)
+- `loadtest/scripts/run-measure.sh` (확장점만 추가: `K6_SCRIPT`, 측정 전·후 hook. env를 주지 않으면 지금과 같은 동작)
 - `loadtest/.env.example`, `loadtest/README.md` (13절 추가, 구성·고정 환경값 표 갱신)
 - `loadtest/results/<측정일>-place-search-isolation-baseline.md` (신규)
 - `docs/lessons-log.md` (해당 시)
@@ -61,7 +66,8 @@
 ## 항목별 작업
 1. **설정 분리**: `KakaoMapProperties`에 `@NotBlank @DefaultValue("https://dapi.kakao.com") String baseUrl`. `application.yaml`에 `base-url: ${KAKAO_MAP_BASE_URL:https://dapi.kakao.com}`. `PlaceService`는 `baseUrl + "/v2/local/search/keyword.json"`으로 조립한다.
    - 코드 기본값을 두는 이유: `src/test/resources/application.yaml`이 main의 `application.yaml`을 가려서, yaml 기본값만 두면 테스트 컨텍스트에서 `@NotBlank`가 깨질 수 있다.
-2. **가짜 카카오 서버** (`loadtest/fake-kakao/server.mjs`, 사용법은 같은 폴더 README 없이 루트 README 13절에)
+2. **가짜 카카오 서버** (진입점 `loadtest/fake-kakao/server.mjs` + 역할별 모듈 `loadtest/fake-kakao/lib/*.mjs`. 사용법은 루트 README 13절에)
+   - 모듈 경계: 고정 응답, 모드 설정·검증, 통계, API 서버(열기·닫기), 제어 서버, HTTP 유틸. 진입점은 env 읽기·조립·시작·종료만 한다.
    - API 포트: `GET /v2/local/search/keyword.json` → 카카오 응답 형식(meta + documents 15건)의 고정 JSON. 그 외 경로는 404.
    - 제어 포트: `POST /__control` `{"mode":"ok|delay|status|hang|refuse","delayMs":N,"status":N}`, `GET /__stats`(모드별 받은 요청 수, 응답 완료 수, 진행 중 수), `POST /__stats/reset`.
    - `refuse`는 API 리스너를 닫고 열린 keep-alive 연결도 끊는다. 다른 모드로 바꾸면 다시 연다.
@@ -69,7 +75,10 @@
    - 기본 바인드는 `127.0.0.1`.
 3. **Tomcat 지표**: `.env.example`에 `SERVER_TOMCAT_MBEANREGISTRY_ENABLED=true`와 `KAKAO_MAP_BASE_URL=http://localhost:58080`을 추가한다. `hikari-sampler.sh`에 Hikari acquire(count/sum/max)와 API 포트 Tomcat 커넥터의 busy/current/max 열을 기존 열 뒤에 추가한다.
 4. **k6** (`place-search-isolation.js`): 위 두 시나리오. read-api-baseline.js의 토큰 서명·대상 선택·요청 생성은 `lib/`로 옮겨 두 스크립트가 함께 쓴다(복사하지 않는다). 장소 검색 요청은 고정 검색어 목록 중 하나와 좌표·반경을 넣는다. 요약 JSON에 단계 × API별 p95·실패율, 장소 검색의 상태 코드·`code` 분포와 응답 시간을 남긴다.
-5. **측정 래퍼** (`run-place-isolation-measure.sh <조건>`): `measure-lock.sh` 잠금 → 가짜 카카오 C1 → 웜업 2분과 남은 요청 대기 → 조건 설정·통계 초기화 → 샘플러·외부 부하 기록 시작 → k6 → 가짜 카카오 통계 덤프 → C1 복구. 결과는 `results/raw/<RUN_ID>-place-<조건>-*`.
+5. **측정 래퍼** (`run-place-isolation-measure.sh <조건>`): 잠금·웜업·pg_stat_statements·샘플러·외부 부하 기록은 `run-measure.sh`를 그대로 쓴다(복사하지 않는다). 래퍼는 조건 설정과 가짜 카카오 통계만 맡는다.
+   - `run-measure.sh`에 확장점을 더한다: `K6_SCRIPT`(기본 `loadtest/k6/read-api-baseline.js`), `PRE_MEASURE_HOOK`(웜업·남은 요청 대기 뒤, 샘플러 시작 전에 실행), `POST_MEASURE_HOOK`(k6 종료 뒤 실행). 셋 다 주지 않으면 지금과 같은 순서·명령이다. 웜업은 계속 read-api-baseline.js(mixed 비중)로 한다.
+   - 순서: 가짜 카카오 C1 → `run-measure.sh`(웜업 → PRE hook: 조건 설정·통계 초기화 → 샘플러 → k6 → POST hook: 통계 덤프) → C1 복구. 결과는 `results/raw/<RUN_ID>-place-<조건>-*`.
+   - 가짜 카카오 제어(`set_mode`, `reset_stats`, `dump_stats`, `wait_inflight_zero`)는 `loadtest/scripts/lib/fake-kakao.sh`에 두고 source해서 쓴다.
    - **실제 카카오 보호**: 시작 전에 장소 검색 1건을 보내 가짜 카카오 `received`가 1 늘었는지 확인하고, 아니면 k6를 돌리지 않고 멈춘다.
 6. **스모크(본 측정 전)**: D5000에서 장소 검색 1건을 보내고, 그 5초 동안 Hikari active가 1 오르는지 본다. `HttpClient` 기본 HTTP/2가 `http://`에 보내는 `Upgrade: h2c` 요청을 가짜 서버가 HTTP/1.1로 정상 응답하는지도 여기서 본다.
 7. **측정과 결과 문서**: 위 "측정 설계". 결과 문서에 조건별 표(처음 불합격 RPS, 단계별 p95·실패율, 장소 검색 응답 시간·상태 분포, Hikari active/pending/acquire, Tomcat busy, 가짜 카카오 받은 요청 수), 커넥션 점유 여부 판정, 개선 후보(후속 이슈)를 적는다.
@@ -85,6 +94,8 @@
 - [ ] `PlaceService`에 `@Transactional(readOnly = true)`·타임아웃 값이 그대로 남아 있음(개선을 섞지 않음)
 - [ ] 가짜 서버: 모드 5종 각각에서 `curl`로 기대 동작(지연 시간, 500, 무응답, 연결 거부)과 `/__stats` 증가를 확인한 기록이 결과 문서에 있음
 - [ ] read-api-baseline.js를 공용 코드 추출 후 `MODE=mixed DURATION=10s`로 돌려 요청 비중·상태가 추출 전과 같음
+- [ ] `run-measure.sh`를 새 env 없이 실행하면 확장 전과 같은 명령이 같은 순서로 실행됨(diff 검토 + 측정 세션에서 `DURATION=10s solo map_pins` 1회)
+- [ ] 가짜 서버 모듈 분리 뒤 모드 5종 `curl` 확인을 다시 통과함(분리 전 출력과 같은 결과)
 - [ ] 스모크 결과(Hikari active 변화, h2c 응답)가 결과 문서에 있음
 - [ ] 9조건 측정 결과와 위 판정 표가 결과 문서에 있고, 모든 수치에 원시 파일 이름이 붙어 있음
 - [ ] 개선 후보가 후속 이슈로 나눌 수 있는 단위로 정리돼 있음
@@ -92,7 +103,7 @@
 ## 커밋 구성
 1. `kakao.map.base-url` 설정 분리 + `PlaceServiceTest`
 2. 가짜 카카오 서버 + `.env.example`(base-url, mbeanregistry) + 샘플러 열 추가
-3. k6 시나리오(+ 공용 코드 추출) + 측정 래퍼 + README 13절
+3. k6 시나리오(+ 공용 코드 추출) + 측정 래퍼(+ `run-measure.sh` 확장점, `lib/fake-kakao.sh`) + README 13절(+ `-hikari.csv` 열 설명 갱신)
 4. 결과 문서 (+ lessons-log)
 
 ## 하지 말 것
