@@ -55,7 +55,7 @@
 - `src/main/resources/application.yaml` (`kakao.map.base-url` 한 줄)
 - `src/test/java/kusitms/spin/tikitak/service/place/PlaceServiceTest.java` (신규)
 - `loadtest/fake-kakao/` (신규)
-- `loadtest/k6/place-search-isolation.js` (신규), `loadtest/k6/lib/` (신규, 아래 공용 코드 추출 시)
+- `loadtest/k6/place-search-isolation.js`, `loadtest/k6/place-search-probe.js` (신규), `loadtest/k6/lib/` (신규, 아래 공용 코드 추출 시)
 - `loadtest/k6/read-api-baseline.js` (공용 코드를 `lib/`로 옮기는 것만. 요청 구성·비중·옵션은 그대로)
 - `loadtest/scripts/run-place-isolation-measure.sh` (신규), `loadtest/scripts/lib/fake-kakao.sh` (신규, 가짜 서버 제어 함수), `loadtest/scripts/hikari-sampler.sh` (열을 **뒤에만** 추가)
 - `loadtest/scripts/run-measure.sh` (확장점만 추가: `K6_SCRIPT`, 측정 전·후 hook. env를 주지 않으면 지금과 같은 동작)
@@ -79,7 +79,12 @@
    - `run-measure.sh`에 확장점을 더한다: `K6_SCRIPT`(기본 `loadtest/k6/read-api-baseline.js`), `PRE_MEASURE_HOOK`(웜업·남은 요청 대기 뒤, 샘플러 시작 전에 실행), `POST_MEASURE_HOOK`(k6 종료 뒤 실행). 셋 다 주지 않으면 지금과 같은 순서·명령이다. 웜업은 계속 read-api-baseline.js(mixed 비중)로 한다.
    - 순서: 가짜 카카오 C1 → `run-measure.sh`(웜업 → PRE hook: 조건 설정·통계 초기화 → 샘플러 → k6 → POST hook: 통계 덤프) → C1 복구. 결과는 `results/raw/<RUN_ID>-place-<조건>-*`.
    - 가짜 카카오 제어(`set_mode`, `reset_stats`, `dump_stats`, `wait_inflight_zero`)는 `loadtest/scripts/lib/fake-kakao.sh`에 두고 source해서 쓴다.
-   - **실제 카카오 보호**: 시작 전에 장소 검색 1건을 보내 가짜 카카오 `received`가 1 늘었는지 확인하고, 아니면 k6를 돌리지 않고 멈춘다.
+   - 구현에서 정한 것(2026-12-23, 커밋 3):
+     - 실제 카카오 보호 확인은 PRE hook 첫 단계(웜업 뒤, 측정 k6 전)에서 한다. `run-measure.sh`가 정한 BASE_URL·JWT_SECRET을 그대로 쓰려는 것이다. 웜업은 장소 검색을 부르지 않으므로 그 전에 카카오로 요청이 갈 일이 없다. 대가는 확인 실패 시 웜업 2분이 버려지는 것.
+     - 보호 확인 요청은 `loadtest/k6/place-search-probe.js`(1건, k6 lib의 서명·요청 모듈 재사용)로 보낸다.
+     - 단계별 dropped는 k6 요약에 단계 태그가 없어 POST hook이 `-k6-metrics.csv.gz`에서 센다(`-dropped-by-stage.csv`). 장소 검색 요약은 outcome 6분류까지만 넣고, 정확한 status·code 분포는 같은 CSV에서 센다.
+     - `FIXED_RATE`는 기본값 없이 필수(결정 5대로 상한 ramp 뒤 정한다).
+   - **실제 카카오 보호**: 측정 k6 전에(위 "구현에서 정한 것") 장소 검색 1건을 보내 가짜 카카오 `received`가 1 늘었는지 확인하고, 아니면 k6를 돌리지 않고 멈춘다.
 6. **스모크(본 측정 전)**: D5000에서 장소 검색 1건을 보내고, 그 5초 동안 Hikari active가 1 오르는지 본다. `HttpClient` 기본 HTTP/2가 `http://`에 보내는 `Upgrade: h2c` 요청을 가짜 서버가 HTTP/1.1로 정상 응답하는지도 여기서 본다.
 7. **측정과 결과 문서**: 위 "측정 설계". 결과 문서에 조건별 표(처음 불합격 RPS, 단계별 p95·실패율, 장소 검색 응답 시간·상태 분포, Hikari active/pending/acquire, Tomcat busy, 가짜 카카오 받은 요청 수), 커넥션 점유 여부 판정, 개선 후보(후속 이슈)를 적는다.
 

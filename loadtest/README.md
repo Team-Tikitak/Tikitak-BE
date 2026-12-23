@@ -11,7 +11,7 @@
 loadtest/
 ├── docker-compose.yml        # Postgres 17.6 + Redis + Prometheus(설정 포함) + Grafana (프로젝트 이름 기본 tikitak-loadtest, 10번)
 ├── initdb/                   # 볼륨이 비어 있을 때 한 번 실행 (pg_stat_statements 확장 생성)
-├── .env.example              # 앱 실행용 env 템플릿 (가짜 R2·Kakao·OAuth 값, actuator 포트 8081 분리)
+├── .env.example              # 앱 실행용 env 템플릿 (가짜 R2·Kakao·OAuth 값, actuator 포트 8081 분리, 장소 검색은 가짜 카카오 서버로)
 ├── .env                      # 위 파일을 복사해 만든다. 커밋하지 않는다
 ├── sql/
 │   ├── 00_common.sql         # 공통 시드: member, team, team_member (#217, #215 공유)
@@ -20,8 +20,15 @@ loadtest/
 │   ├── 30_targets.sql        # k6 입력 JSON 추출 (읽기 전용, #217. growth도 변수로 공용)
 │   ├── growth/               # 성장 시나리오 시드 00_common / 10_feed / 20_notification (#232, 6-4). 스트레스 시드와 같은 DB에 넣지 않는다
 │   └── NN_<기능>.sql          # 기능별 시드. 00_common 다음에 번호 순서대로 실행한다
+├── fake-kakao/
+│   ├── server.mjs            # 가짜 카카오 장소 검색 서버 진입점 (Node 22 표준 라이브러리만, 13번)
+│   └── lib/                  # 고정 응답·모드 설정·통계·API 서버·제어 서버·HTTP 유틸 모듈
 ├── k6/
 │   ├── read-api-baseline.js  # 조회 API 측정 시나리오 (mixed / ramp / solo, #217)
+│   ├── place-search-isolation.js  # 고정 조회 부하 + 장소 검색 단계 부하 (#250, 13번)
+│   ├── place-search-probe.js # 장소 검색 1건 (실제 카카오 보호 확인, 13번)
+│   ├── lib/                  # 두 시나리오가 함께 쓰는 모듈: env 파싱, 토큰 서명, 입력 데이터, 대상 고르기,
+│   │                         #   조회 API 요청, 단계 계획, 요약 유틸, 장소 검색 요청·응답 판정·요약 (#250)
 │   └── data/                 # 시드에서 뽑은 k6 입력(targets.json, comment-feeds.json). 커밋하지 않는다
 ├── scripts/
 │   ├── extract-comment-feeds.sh  # 댓글 요청 대상(팀별 최신 피드 20개) 추출
@@ -29,7 +36,10 @@ loadtest/
 │   ├── hikari-sampler.sh     # /actuator/prometheus의 Hikari 지표를 1초마다 CSV로
 │   ├── measure-lock.sh       # PC 공용 측정 잠금. 시드·측정은 이것으로 감싼다(10-4)
 │   ├── external-load-sampler.sh / .ps1  # 측정과 무관한 호스트 프로세스·컨테이너 CPU 기록과 오염 판정(10-5)
-│   └── run-measure.sh        # 잠금 + 측정 전 웜업 + 위를 묶은 측정 1회 실행 래퍼
+│   ├── run-measure.sh        # 잠금 + 측정 전 웜업 + 위를 묶은 측정 1회 실행 래퍼 (K6_SCRIPT·hook 확장점, 13-5)
+│   ├── run-place-isolation-measure.sh  # 장소 검색 격리 측정 조건 1개 (run-measure.sh 위에 조건 설정·보호 확인, 13번)
+│   └── lib/
+│       └── fake-kakao.sh     # 가짜 카카오 서버 제어 함수 (source해서 쓴다, 13-2)
 ├── grafana/
 │   ├── provisioning/         # 데이터소스(Prometheus)와 대시보드 자동 로드 설정
 │   └── dashboards/           # Tikitak Backend 대시보드 JSON (운영 대시보드를 로컬용으로 고친 복사본)
@@ -65,6 +75,7 @@ loadtest/
 | 앱 | `./gradlew bootJar` 결과 jar를 `java -Duser.timezone=Asia/Seoul -jar`로 실행. 프로필 `dev`. devtools 안 씀 | 아래 절차 |
 | 앱 포트 | API **8080**, actuator **8081**(`MANAGEMENT_SERVER_PORT=8081`) | `.env.example` |
 | Hikari 풀 | `SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE=10` | `.env.example` |
+| Tomcat MBean 등록 | `SERVER_TOMCAT_MBEANREGISTRY_ENABLED=true` (#250부터. `tomcat_threads_*` 지표를 노출해 `hikari-sampler.sh`가 읽는다). 켜서 생기는 오버헤드는 확인하지 않았다 | `.env.example` |
 | 측정 전 웜업 | 앱 기동 후 매 측정 전 mixed 비중 100 RPS로 2분 (8-0 참고) | `scripts/run-measure.sh` |
 
 Prometheus·Grafana의 CPU 제한(합계 1개)은 Postgres 제한(2개)과 별개로 호스트 CPU에서 나온다. 앱·k6도 같은 호스트 CPU를 쓰므로 측정 도중에는 두 컨테이너의 제한도 바꾸지 않는다.
@@ -722,7 +733,7 @@ PREWARM_DURATION=20s DURATION=10s bash loadtest/scripts/run-measure.sh solo comm
 | `-prewarm-k6.log` / `-prewarm-k6-summary.json` | 측정 전 웜업 결과(`<RUN_ID>-prewarm-*`). 판정에 쓰지 않는다 |
 | `-k6-summary.json` | k6 `handleSummary` 결과. `meta`(모드, 시나리오, 비중, setup 끝 시각, ramp 일정)와 모든 지표(P95·P99 포함) |
 | `-k6.log` | k6 stdout. 끝에 API별(ramp는 단계별도) count·avg·P95·P99·max·실패율·check 표 |
-| `-hikari.csv` | `epoch_ms,time,active,pending,idle,max`. 1초 간격 |
+| `-hikari.csv` | `epoch_ms,time,active,pending,idle,max,acquire_count,acquire_sum_s,acquire_max_s,tomcat_busy,tomcat_current,tomcat_max`. 1초 간격. 앞 6열은 #217부터 같다. 뒤 6열은 #250에서 더했다: `acquire_count`·`acquire_sum_s`는 Hikari 커넥션 획득 대기의 앱 기동 뒤 누적값(구간 값은 두 샘플의 차이), `acquire_max_s`는 Micrometer 최근 구간(기본 2분, 감쇠)의 최대 대기 초, `tomcat_*`는 API 포트 커넥터(`http-nio-<API 포트>`)의 busy·current·max 스레드 수(`SERVER_TOMCAT_MBEANREGISTRY_ENABLED=true`가 아니면 비어 있다). 자세한 뜻은 `hikari-sampler.sh` 머리 주석 |
 | `-pgss.csv` / `-pgss.txt` | `total_exec_time` 상위 50개 쿼리의 calls·rows·총/평균/최대 시간·공유 버퍼 hit/read·쿼리 전문(csv) / 합계와 표(txt) |
 | `-stages.csv` | ramp만. 단계별 구간의 절대 시각(epoch ms) |
 | `-k6-metrics.csv.gz` | ramp만. 요청 단위 원시 지표(단계별 `dropped_iterations` 시점 확인용) |
@@ -1183,3 +1194,149 @@ dev 서버는 develop push로만 배포된다(`.github/workflows/cd.yml`). Runne
 2. 12-1의 시각 구간을 피해 Komodo에서 재배포한다. dev Runner에는 로컬 스크립트의 시각 검사가 없으므로 사람이 시각을 고른다. 앱이 뜨면 측정이 한 번 돌고 Komodo 로그에 `FCM dry run` 줄이 남는다. 그 줄을 `loadtest/results/raw/`에 저장한다.
 3. 동시 1과 동시 4를 각각 재려면 `FCM_DRYRUN_CONCURRENCY`를 바꿔 재배포한다.
 4. **끝나면 1번에서 바꾼 줄을 되돌리고, Komodo 스택 변수의 실제 토큰도 지운다.** CD는 이미지 태그만 바꾸므로, 되돌리지 않으면 재시작할 때마다 측정이 다시 돈다.
+
+### 13. 장소 검색 격리 측정 (#250)
+
+카카오 장소 검색이 느려지거나 실패할 때, 장소 검색과 무관한 조회 API(#232 mixed 8종)가 느려지는지 잰다. 장소 검색이 카카오를 기다리는 동안 DB 커넥션을 잡는지도 본다. 계약: [docs/contracts/2026-12-23-place-search-isolation-baseline.md](../docs/contracts/2026-12-23-place-search-isolation-baseline.md). 결과 문서는 측정 뒤 `results/`에 추가한다.
+
+**실제 카카오 API에 요청하지 않는다.** 앱은 `loadtest/.env`의 `KAKAO_MAP_BASE_URL=http://localhost:58080`(가짜 카카오 서버)으로 장소 검색을 보내고, `KAKAO_MAP_REST_API_KEY`는 가짜 값이다. 래퍼는 측정 k6 전에 장소 검색 1건을 보내 가짜 서버가 받았는지 확인하고, 받지 않았으면 멈춘다(13-5).
+
+#### 13-1. 전제
+
+- #232 성장 시드(6-4)와 그 k6 대상(6-4-5 `targets.json`, 8-1 `comment-feeds.json`). k6 env는 `PICK=member BIG_TEAM_RATIO=0 HEAVY_COMMENT_RATIO=0`(6-4-5).
+- `loadtest/.env`가 최신 `.env.example`의 아래 두 줄을 갖고 있어야 한다. 예전에 복사한 `.env`에는 없으니 직접 더하고 앱을 다시 띄운다.
+  - `KAKAO_MAP_BASE_URL=http://localhost:58080` (없으면 앱이 실제 카카오 주소로 요청한다. 보호 확인에서 멈춘다)
+  - `SERVER_TOMCAT_MBEANREGISTRY_ENABLED=true` (없으면 `-hikari.csv`의 Tomcat 열이 비어 있다)
+- 가짜 카카오 서버(13-2)를 앱과 같은 호스트에서 띄운다. Node 22(표준 라이브러리만, npm 설치 없음).
+
+#### 13-2. 가짜 카카오 서버 (`fake-kakao/server.mjs`)
+
+```bash
+node loadtest/fake-kakao/server.mjs     # 다른 창에서 포그라운드로. Ctrl+C로 종료
+```
+
+| 항목 | 값 |
+|---|---|
+| API 포트 | `FAKE_KAKAO_PORT`(기본 58080). `GET /v2/local/search/keyword.json` → 카카오 응답 형식(meta + documents 15건)의 고정 JSON. 다른 경로는 404 |
+| 제어 포트 | `FAKE_KAKAO_CONTROL_PORT`(기본 58081). API 포트를 닫는 `refuse`에서도 조건을 되돌릴 수 있게 따로 둔다 |
+| 바인드 | `FAKE_KAKAO_HOST`(기본 `127.0.0.1`) |
+| `POST /__control` | `{"mode":"ok\|delay\|status\|hang\|refuse","delayMs":N,"status":N}`. `delay`는 `delayMs` 필수, `status`는 생략 시 500 |
+| `GET /__control` | 현재 설정 |
+| `GET /__stats` | `byMode.<mode>.{received, completed, inFlight, clientAborted, serverAborted}`, `notFound`, `config`, `apiListening`, `startedAt` |
+| `POST /__stats/reset` | 통계를 0으로 |
+
+모드 동작과 세부 사항(h2c 업그레이드 요청 처리, refuse가 열린 연결을 끊는 방식)은 `server.mjs` 머리 주석에 있다.
+
+셸에서 제어할 때는 `scripts/lib/fake-kakao.sh`를 source한다(래퍼도 이것을 쓴다). 제어 주소는 `FAKE_KAKAO_CONTROL_URL`(기본 `http://127.0.0.1:58081`)이다.
+
+```bash
+source loadtest/scripts/lib/fake-kakao.sh
+fk_require_running                 # 제어 포트 응답 확인
+fk_set_mode delay 1000             # ok | delay <ms> | status [코드] | hang | refuse
+fk_received ok                     # 그 모드의 received
+fk_wait_inflight_zero 30           # 진행 중 요청이 0이 될 때까지(최대 30초)
+fk_dump_stats /tmp/s.json && fk_stats_table /tmp/s.json
+fk_reset_stats
+fk_set_mode ok                     # C1로 되돌림
+```
+
+#### 13-3. 조건
+
+| 조건 | 가짜 카카오 | `place` 시나리오 |
+|---|---|---|
+| C0 | ok | 없음(`PLACE_OFF=1`). 고정 부하만 같은 시간 |
+| C1 | ok (즉시 정상 응답) | 있음 |
+| D100 / D1000 / D3000 / D5000 | delay 100 / 1000 / 3000 / 5000ms 뒤 정상 응답 | 있음 |
+| F5XX | status 500 | 있음 |
+| FHANG | hang (응답하지 않음. 앱의 요청 타임아웃 5초로 끝난다) | 있음 |
+| FREFUSE | refuse (API 포트를 닫음. 연결 거부) | 있음 |
+
+이 표는 `run-place-isolation-measure.sh`의 `CONDITION_TABLE` 하나에서 정한다. 조건을 더할 때도 그 표만 고친다.
+
+k6 시나리오(`k6/place-search-isolation.js`)는 두 개를 동시에 돌린다.
+
+- `fixed`: 8-2와 같은 8종·비중, `FIXED_RATE` RPS(`constant-arrival-rate`). 길이는 `place` 전체 길이와 같다(기본 12분 50초).
+- `place`: `GET /api/v1/places/search`만. `PLACE_RATES`(기본 `1,2,5,10,20,40`) 단계마다 `STAGE_DURATION`(기본 2m) 유지, 사이 `TRANSITION`(기본 10s) 선형 전환(`ramping-arrival-rate`). 검색어·좌표·반경은 `k6/lib/place-search.js`의 고정 목록에서 하나씩 고른다(가짜 서버는 쿼리를 보지 않는다).
+- 두 시나리오 요청 모두에 장소 검색 단계 태그를 붙인다: 유지 구간 `p001`, `p002`, `p005`, `p010`, `p020`, `p040`, 전환 구간 `transition`. C0도 단계 계획은 그대로라 같은 태그로 C1 이후와 비교한다.
+- VU는 시나리오별: `MAX_VUS_FIXED`(기본 300), `MAX_VUS_PLACE`(기본 400. 40 RPS × 5초 대기 ≈ 200의 2배). `fixed`가 `place` 때문에 VU 부족으로 dropped되지 않게 나눴다.
+- threshold는 모두 항상 통과하는 조건이다(단계별 하위 지표를 요약에 남기려고 건다). k6 종료 코드로 판정하지 않는다.
+- `PLACE_RATES=`(빈 값)이면 단계 계획이 없고 `fixed`만 `FIXED_DURATION`(기본 5m) 돈다(동작 확인용).
+
+#### 13-4. 고정 부하(`FIXED_RATE`) 정하기
+
+고정 부하는 **이 PC에서 잰 상한의 60%**다(계약 결정 5). #232의 50 RPS는 다른 PC 값이라 그대로 쓰지 않는다.
+
+1. 성장 시드를 넣고 앱을 띄운 뒤, 장소 검색 없이 ramp를 한 번 돈다(기본 단계 25/50/100/200/400, 약 11분 + 웜업 2분).
+   ```bash
+   PICK=member BIG_TEAM_RATIO=0 HEAVY_COMMENT_RATIO=0 bash loadtest/scripts/run-measure.sh ramp
+   ```
+2. 상한 = 단계별 표(`-k6.log`)에서 P95 < 300ms·실패율 < 1%이고 그 단계에 `dropped_iterations`가 없는(`-k6-metrics.csv.gz`) 가장 높은 단계 RPS.
+3. `FIXED_RATE` = 상한 × 0.6을 10 단위로 내린 값. 예: 상한 100 → 60. 결과 문서에 ramp RUN_ID·단계 값과 계산을 적는다.
+
+#### 13-5. 실행 (`scripts/run-place-isolation-measure.sh`)
+
+```bash
+# 조건 하나 (가짜 카카오 서버와 앱이 떠 있어야 한다)
+PICK=member BIG_TEAM_RATIO=0 HEAVY_COMMENT_RATIO=0 FIXED_RATE=60 bash loadtest/scripts/run-place-isolation-measure.sh C1
+
+# 9조건을 잠금 한 번 안에서 연달아. C0을 같은 앱 기동에서 먼저 재서 비교 기준으로 쓴다(#232에서 회차마다 p95가 3배까지 달랐다)
+bash loadtest/scripts/measure-lock.sh bash -c '
+  export PICK=member BIG_TEAM_RATIO=0 HEAVY_COMMENT_RATIO=0 FIXED_RATE=60
+  for c in C0 C1 D100 D1000 D3000 D5000 F5XX FHANG FREFUSE; do
+    bash loadtest/scripts/run-place-isolation-measure.sh "$c"; rc=$?
+    echo "== $c exit $rc"
+    [ "$rc" -eq 1 ] || [ "$rc" -eq 2 ] && break   # 1: 보호 확인·hook·웜업 대기 실패, 2: 사용법·앱 응답 없음
+  done'
+```
+
+래퍼가 하는 일(순서):
+
+1. 가짜 카카오 제어 포트 확인, C1(ok)로 둔다. 웜업 동안 C1이다
+2. `run-measure.sh place <조건>`(8-4)을 `K6_SCRIPT=loadtest/k6/place-search-isolation.js`와 hook으로 부른다: 잠금 → 웜업(read-api-baseline.js mixed 비중 2분, 8-0) → 남은 요청 대기 →
+   **PRE hook**: (a) 실제 카카오 보호 — C1에서 `k6/place-search-probe.js`로 장소 검색 1건을 보내 가짜 카카오 `ok` `received`가 정확히 1 늘었고 응답이 200인지 본다. 아니면 hook이 실패해 측정 k6를 돌리지 않고 멈춘다(종료 코드 1). (b) 조건 모드로 바꾸고 가짜 카카오 통계를 0으로 →
+   `pg_stat_statements` reset → Hikari 샘플러 → 측정 k6 → 샘플러 종료 →
+   **POST hook**: 가짜 카카오 통계 저장, 단계별 dropped 집계 → `pg_stat_statements` 덤프 → 단계별 Hikari active/pending 최대값
+3. 끝나면(실패·Ctrl+C 포함) 가짜 카카오를 C1로 되돌리고 진행 중 요청이 0이 될 때까지 기다린다
+
+조건 하나는 웜업 2분 + 측정 12분 50초에 외부 부하 샘플러 준비(10초 안팎, 10-5)·남은 요청 대기·덤프 시간이 더해진다(계산, 약 15분). 9조건이면 약 2시간 15분 이상이다.
+
+`run-measure.sh`의 확장점은 다른 측정에도 쓸 수 있다. 셋 다 주지 않으면 확장 전과 같은 명령이 같은 순서로 돈다(머리 주석).
+
+| env | 뜻 |
+|---|---|
+| `K6_SCRIPT` | 측정 k6 스크립트(기본 `loadtest/k6/read-api-baseline.js`). 웜업은 계속 read-api-baseline.js |
+| `PRE_MEASURE_HOOK` | 웜업·남은 요청 대기 뒤, reset·샘플러 시작 전에 `bash -c`로 실행. 실패하면 측정 중단 |
+| `POST_MEASURE_HOOK` | k6·샘플러 종료 뒤, 덤프 전에 실행. 실패해도 덤프는 한다 |
+
+hook에는 `MEASURE_PREFIX`(결과 파일 접두사)가 env로 간다. `MODE=place`는 `K6_SCRIPT`가 있어야 하고, ramp처럼 `--out csv=...-k6-metrics.csv.gz`와 단계별 Hikari 최대값을 낸다.
+
+#### 13-6. 결과 파일과 판정
+
+결과는 `loadtest/results/raw/<RUN_ID>-place-<조건>-*`다(8-4의 파일 + 아래).
+
+| 파일 | 내용 |
+|---|---|
+| `-k6-summary.json` | `meta`(조건, `fixedRate`, `placeRates`, 시나리오, 단계 일정, 검색어 목록), `judgement`(단계별 판정), 모든 지표 |
+| `-k6.log` | 단계별 고정 부하 API 표, 판정 줄과 "처음 불합격", 장소 검색 단계별 표(응답 시간 분포·실패율·outcome 수), outcome별 응답 시간 |
+| `-stages.csv` | 단계 구간의 절대 시각(epoch ms). 전환 구간 포함 |
+| `-dropped-by-stage.csv` | `-stages.csv` 구간별 `dropped_iterations`(`fixed_dropped`, `place_dropped`). k6 CSV의 시각이 초 단위라 경계에서 1초 오차가 있다 |
+| `-k6-metrics.csv.gz` | 요청 단위 원시 지표. 장소 검색의 정확한 상태 코드·`code` 분포는 `place_outcomes` 줄(`status` 열, `extra_tags`의 `code`·`outcome`·`stage`)로 센다 |
+| `-probe-k6.log` | 보호 확인 요청 1건 결과(`place probe status=... code=... outcome=...`) |
+| `-fake-kakao-start.json` | 조건 적용·통계 초기화 직후 `/__stats`(`config`에 조건 모드) |
+| `-fake-kakao-stats.json` / `.txt` | k6 종료 뒤 `/__stats`와 모드별 표(받은 요청·완료·진행 중·클라이언트가 끊음) |
+| `-hikari.csv` | 8-4와 같다. acquire·Tomcat 열로 장소 검색 단계별 커넥션 대기와 스레드 점유를 본다 |
+
+판정(계약 "측정 설계"): 유지 단계마다 **고정 부하 API 중 하나라도** P95 > 300ms 또는 실패율 ≥ 1%이거나 그 단계 `fixed_dropped` > 0이면 불합격이다. 조건별로 처음 불합격한 장소 검색 RPS를 낸다.
+
+- P95·실패율 판정은 k6 요약이 한다(`-k6.log`의 판정 줄, `judgement.stages[].verdict`). 요약에는 단계별 dropped가 없으므로(`dropped_iterations`에는 단계 태그가 붙지 않는다) `-dropped-by-stage.csv`의 `fixed_dropped`를 함께 본다.
+- 전환 구간(`transition`)은 판정하지 않는다.
+- 장소 검색 outcome: `ok`(200·success), `place001`(카카오 호출 실패. 5xx·무응답·연결 거부가 모두 이것), `other_code`, `no_code`, `bad_body`, `network_error`(k6가 응답을 못 받음). 원인은 응답 시간과 앱 로그로 나눈다(타임아웃·연결 거부도 앱 로그에는 `response parsing failed`로 찍힌다).
+- `place`의 dropped(`place_dropped`)는 판정에 쓰지 않는다. 장소 검색이 목표 RPS에 못 미쳤다는 뜻이라 결과 문서에 같이 적는다.
+
+#### 13-7. 주의
+
+- **실제 카카오 주소를 쓰지 않는다.** `KAKAO_MAP_REST_API_KEY`에 실제 키를 넣지 않는다. 보호 확인이 실패하면 `.env`의 `KAKAO_MAP_BASE_URL`과 앱 재기동 여부부터 본다.
+- 가짜 서버는 받은 요청을 모두 센다. 측정 중에 다른 클라이언트(수동 `curl` 등)가 가짜 서버를 부르면 보호 확인이 실패하거나 통계가 섞인다.
+- `refuse`를 `curl`로 확인하면 Windows Git Bash의 `curl`은 닫힌 포트에서 약 2초 뒤 실패한다(curl 쪽 동작). 앱의 JDK HttpClient는 40ms 안에 실패했다(`server.mjs` 머리 주석, 2026-12-23 확인). curl의 2초를 연결 거부 지연으로 적지 않는다.
+- 같은 PC의 다른 작업 폴더가 가짜 서버 포트를 쓰면 `FAKE_KAKAO_PORT`·`FAKE_KAKAO_CONTROL_PORT`를 바꿔 띄우고, `FAKE_KAKAO_CONTROL_URL`과 `.env`의 `KAKAO_MAP_BASE_URL`도 맞춘다.
+- 래퍼가 C1로 되돌리지 못했다는 메시지가 나오면 다음 측정 전에 `source loadtest/scripts/lib/fake-kakao.sh; fk_set_mode ok`를 직접 실행한다.
