@@ -5,8 +5,8 @@
 //   고정 부하 API 중 하나라도 p95 > 300ms 또는 실패율 >= 1%면 그 단계 불합격.
 //   fixed의 dropped_iterations는 태그에 단계가 없어 요약에는 전체 수만 있다. 단계별 수는 run-place-isolation-measure.sh가
 //   k6 원시 CSV(-k6-metrics.csv.gz)와 -stages.csv로 -dropped-by-stage.csv를 만든다.
-import { PLACE_OUTCOMES } from './place-response.js';
-import { counterValue, findMetricByTags, fmt, pad, rows } from './summary.js';
+import { PLACE_OUTCOMES } from './response.js';
+import { counterValue, findMetricByTags, fmt, pad, rows } from '../common/summary.js';
 
 export const P95_LIMIT_MS = 300;
 export const FAIL_RATE_LIMIT = 0.01;

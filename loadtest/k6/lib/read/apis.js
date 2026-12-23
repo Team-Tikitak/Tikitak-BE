@@ -3,7 +3,7 @@
 import { pick, randInt } from './picker.js';
 
 // baseUrl: API 주소, pickMode: 'team' | 'member', heavyCommentRatio: 0~1
-// picker: lib/picker.js createPicker()의 반환값, targets: lib/targets.js loadTargets()의 반환값
+// picker: lib/read/picker.js createPicker()의 반환값, targets: lib/read/targets.js loadTargets()의 반환값
 export function createReadApis({ baseUrl, pickMode, heavyCommentRatio, picker, targets }) {
 	const { pickTeam, pickTarget, teamOf } = picker;
 	const { heavyFeeds, deepCursors } = targets;

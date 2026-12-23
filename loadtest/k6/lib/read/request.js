@@ -3,12 +3,12 @@ import http from 'k6/http';
 import { check } from 'k6';
 import { Counter } from 'k6/metrics';
 import { MAX_PICK_ATTEMPTS } from './picker.js';
-import { tokenFor } from './token.js';
+import { tokenFor } from '../common/token.js';
 
 // 요청 대상을 못 고른 횟수(PICK=member, MAX_PICK_ATTEMPTS번 실패). summary에 0도 보이도록 항상 출력한다.
 const pickFailures = new Counter('pick_failures');
 
-// api: APIS 키, readApis: lib/read-apis.js createReadApis()의 반환값, pickMode: 'team' | 'member'
+// api: APIS 키, readApis: lib/read/apis.js createReadApis()의 반환값, pickMode: 'team' | 'member'
 // extraTags(): 요청 태그에 더할 태그(예: { stage }). 대상을 고른 뒤에 부른다
 export function executeReadApi(api, readApis, pickMode, extraTags) {
 	const r = readApis.APIS[api].build();

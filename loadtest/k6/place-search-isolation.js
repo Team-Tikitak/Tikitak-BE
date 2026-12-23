@@ -4,7 +4,7 @@
 //   fixed  read-api-baseline.js mixed와 같은 8종·비중을 FIXED_RATE RPS로 고정(constant-arrival-rate), 전 구간
 //   place  장소 검색만 PLACE_RATES 단계로 올린다(ramping-arrival-rate). 단계 STAGE_DURATION 유지, 단계 사이 TRANSITION 선형 전환
 // 두 시나리오의 요청 모두에 장소 검색 단계 태그(stage: p001, p002, ..., 전환 구간은 transition)를 붙여 단계별로 판정한다.
-// threshold는 모두 항상 통과하는 조건이라 k6 종료 코드로 측정이 끊기지 않는다. 판정은 요약(lib/place-summary.js)으로 한다.
+// threshold는 모두 항상 통과하는 조건이라 k6 종료 코드로 측정이 끊기지 않는다. 판정은 요약(lib/place/summary.js)으로 한다.
 //
 // 보통은 scripts/run-place-isolation-measure.sh <조건>이 run-measure.sh를 거쳐 실행한다(README 13).
 // 직접 실행(저장소 루트에서. 가짜 카카오 서버와 앱이 떠 있어야 한다):
@@ -28,17 +28,17 @@
 import http from 'k6/http';
 import { check } from 'k6';
 import { Counter, Trend } from 'k6/metrics';
-import { parseDuration, parseIntList, parsePositiveInt, trimUrl } from './lib/env.js';
-import { createPicker, readPickOptions } from './lib/picker.js';
-import { buildPlaceSearchRequest, PLACE_POINTS, PLACE_QUERIES, PLACE_RADII } from './lib/place-search.js';
-import { classifyPlaceResponse } from './lib/place-response.js';
-import { buildPlaceThresholds, judgeStages, placeSummaryText } from './lib/place-summary.js';
-import { createReadApis } from './lib/read-apis.js';
-import { executeReadApi } from './lib/read-request.js';
-import { createStagePlan } from './lib/stages.js';
-import { counterValue, thresholdsLine, timestamp } from './lib/summary.js';
-import { loadTargets, targetProblems } from './lib/targets.js';
-import { requireJwtSecret, tokenFor } from './lib/token.js';
+import { parseDuration, parseIntList, parsePositiveInt, trimUrl } from './lib/common/env.js';
+import { createPicker, readPickOptions } from './lib/read/picker.js';
+import { buildPlaceSearchRequest, PLACE_POINTS, PLACE_QUERIES, PLACE_RADII } from './lib/place/search.js';
+import { classifyPlaceResponse } from './lib/place/response.js';
+import { buildPlaceThresholds, judgeStages, placeSummaryText } from './lib/place/summary.js';
+import { createReadApis } from './lib/read/apis.js';
+import { executeReadApi } from './lib/read/request.js';
+import { createStagePlan } from './lib/common/stages.js';
+import { counterValue, thresholdsLine, timestamp } from './lib/common/summary.js';
+import { loadTargets, targetProblems } from './lib/read/targets.js';
+import { requireJwtSecret, tokenFor } from './lib/common/token.js';
 
 const BASE_URL = trimUrl(__ENV.BASE_URL, 'http://localhost:8080');
 const MANAGEMENT_URL = trimUrl(__ENV.MANAGEMENT_URL, 'http://localhost:8081');

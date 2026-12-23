@@ -27,8 +27,10 @@ loadtest/
 │   ├── read-api-baseline.js  # 조회 API 측정 시나리오 (mixed / ramp / solo, #217)
 │   ├── place-search-isolation.js  # 고정 조회 부하 + 장소 검색 단계 부하 (#250, 13번)
 │   ├── place-search-probe.js # 장소 검색 1건 (실제 카카오 보호 확인, 13번)
-│   ├── lib/                  # 두 시나리오가 함께 쓰는 모듈: env 파싱, 토큰 서명, 입력 데이터, 대상 고르기,
-│   │                         #   조회 API 요청, 단계 계획, 요약 유틸, 장소 검색 요청·응답 판정·요약 (#250)
+│   ├── lib/                  # 시나리오가 import하는 모듈 (#250). 진입 스크립트는 위 k6/ 바로 아래에 둔다
+│   │   ├── common/           #   어느 시나리오에서나 쓰는 것: env 파싱, 토큰 서명, 단계 계획, 요약 유틸
+│   │   ├── read/             #   조회 API 부하: 요청 유형(APIS 표)·요청 1건, 입력 데이터 로드, 대상 고르기
+│   │   └── place/            #   장소 검색: 요청 만들기, 응답 판정, 판정용 하위 지표·요약
 │   └── data/                 # 시드에서 뽑은 k6 입력(targets.json, comment-feeds.json). 커밋하지 않는다
 ├── scripts/
 │   ├── extract-comment-feeds.sh  # 댓글 요청 대상(팀별 최신 피드 20개) 추출
@@ -1256,7 +1258,7 @@ fk_set_mode ok                     # C1로 되돌림
 k6 시나리오(`k6/place-search-isolation.js`)는 두 개를 동시에 돌린다.
 
 - `fixed`: 8-2와 같은 8종·비중, `FIXED_RATE` RPS(`constant-arrival-rate`). 길이는 `place` 전체 길이와 같다(기본 12분 50초).
-- `place`: `GET /api/v1/places/search`만. `PLACE_RATES`(기본 `1,2,5,10,20,40`) 단계마다 `STAGE_DURATION`(기본 2m) 유지, 사이 `TRANSITION`(기본 10s) 선형 전환(`ramping-arrival-rate`). 검색어·좌표·반경은 `k6/lib/place-search.js`의 고정 목록에서 하나씩 고른다(가짜 서버는 쿼리를 보지 않는다).
+- `place`: `GET /api/v1/places/search`만. `PLACE_RATES`(기본 `1,2,5,10,20,40`) 단계마다 `STAGE_DURATION`(기본 2m) 유지, 사이 `TRANSITION`(기본 10s) 선형 전환(`ramping-arrival-rate`). 검색어·좌표·반경은 `k6/lib/place/search.js`의 고정 목록에서 하나씩 고른다(가짜 서버는 쿼리를 보지 않는다).
 - 두 시나리오 요청 모두에 장소 검색 단계 태그를 붙인다: 유지 구간 `p001`, `p002`, `p005`, `p010`, `p020`, `p040`, 전환 구간 `transition`. C0도 단계 계획은 그대로라 같은 태그로 C1 이후와 비교한다.
 - VU는 시나리오별: `MAX_VUS_FIXED`(기본 300), `MAX_VUS_PLACE`(기본 400. 40 RPS × 5초 대기 ≈ 200의 2배). `fixed`가 `place` 때문에 VU 부족으로 dropped되지 않게 나눴다.
 - threshold는 모두 항상 통과하는 조건이다(단계별 하위 지표를 요약에 남기려고 건다). k6 종료 코드로 판정하지 않는다.

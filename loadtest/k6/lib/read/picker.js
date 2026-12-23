@@ -1,5 +1,5 @@
 // 요청 대상(팀·회원) 고르기 (#250에서 read-api-baseline.js에서 옮김)
-import { parseRatio } from './env.js';
+import { parseRatio } from '../common/env.js';
 
 export const MAX_PICK_ATTEMPTS = 20; // PICK=member에서 API 대상이 있는 팀을 찾을 때까지 회원을 다시 고르는 최대 횟수
 
@@ -27,7 +27,7 @@ export function pick(arr) {
 	return arr[randInt(arr.length)];
 }
 
-// targets: lib/targets.js loadTargets()의 반환값
+// targets: lib/read/targets.js loadTargets()의 반환값
 export function createPicker({ pickMode, bigTeamRatio, targets }) {
 	const { bigTeams, normalTeams, members } = targets;
 

@@ -37,14 +37,14 @@
 // 이 파일에는 모드별 시나리오·threshold·요약 형식만 둔다.
 
 import http from 'k6/http';
-import { parseDuration, parseIntList, trimUrl } from './lib/env.js';
-import { MAX_PICK_ATTEMPTS, createPicker, readPickOptions } from './lib/picker.js';
-import { createReadApis } from './lib/read-apis.js';
-import { executeReadApi } from './lib/read-request.js';
-import { createStagePlan } from './lib/stages.js';
-import { counterValue, rows, thresholdsLine, timestamp } from './lib/summary.js';
-import { loadTargets, targetProblems } from './lib/targets.js';
-import { requireJwtSecret } from './lib/token.js';
+import { parseDuration, parseIntList, trimUrl } from './lib/common/env.js';
+import { MAX_PICK_ATTEMPTS, createPicker, readPickOptions } from './lib/read/picker.js';
+import { createReadApis } from './lib/read/apis.js';
+import { executeReadApi } from './lib/read/request.js';
+import { createStagePlan } from './lib/common/stages.js';
+import { counterValue, rows, thresholdsLine, timestamp } from './lib/common/summary.js';
+import { loadTargets, targetProblems } from './lib/read/targets.js';
+import { requireJwtSecret } from './lib/common/token.js';
 
 const MODE = (__ENV.MODE || 'mixed').toLowerCase();
 const BASE_URL = trimUrl(__ENV.BASE_URL, 'http://localhost:8080');
@@ -55,7 +55,7 @@ const SUMMARY_DIR = (__ENV.SUMMARY_DIR || 'loadtest/results/raw').replace(/\/+$/
 const { pick: PICK, bigTeamRatio: BIG_TEAM_RATIO, heavyCommentRatio: HEAVY_COMMENT_RATIO } = readPickOptions();
 
 // ---------------------------------------------------------------------------
-// 입력 데이터와 요청 유형(lib/targets.js, lib/read-apis.js). open()은 이 파일 기준 경로로 읽는다.
+// 입력 데이터와 요청 유형(lib/read/targets.js, lib/read/apis.js). open()은 이 파일 기준 경로로 읽는다.
 // ---------------------------------------------------------------------------
 const TARGETS_PATH = __ENV.TARGETS || './data/targets.json';
 const COMMENT_FEEDS_PATH = __ENV.COMMENT_FEEDS || './data/comment-feeds.json';
@@ -207,7 +207,7 @@ export function setup() {
 }
 
 // ---------------------------------------------------------------------------
-// 요청 (lib/read-request.js). ramp는 stage 태그를 더한다.
+// 요청 (lib/read/request.js). ramp는 stage 태그를 더한다.
 // ---------------------------------------------------------------------------
 function pickApi() {
 	if (MODE === 'solo') {

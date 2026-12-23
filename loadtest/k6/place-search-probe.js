@@ -10,10 +10,10 @@
 
 import http from 'k6/http';
 import { check } from 'k6';
-import { trimUrl } from './lib/env.js';
-import { buildPlaceSearchRequest } from './lib/place-search.js';
-import { classifyPlaceResponse } from './lib/place-response.js';
-import { requireJwtSecret, tokenFor } from './lib/token.js';
+import { trimUrl } from './lib/common/env.js';
+import { buildPlaceSearchRequest } from './lib/place/search.js';
+import { classifyPlaceResponse } from './lib/place/response.js';
+import { requireJwtSecret, tokenFor } from './lib/common/token.js';
 
 const BASE_URL = trimUrl(__ENV.BASE_URL, 'http://localhost:8080');
 const MEMBER_ID = __ENV.PROBE_MEMBER_ID || '1';
