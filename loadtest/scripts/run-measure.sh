@@ -28,6 +28,18 @@
 #   이 표시는 종료 코드를 바꾸지 않는다. 기준값 env(LOAD_*)는 external-load-sampler.sh 머리말을 본다.
 #
 # 종료 코드는 k6의 것을 돌려준다(threshold 실패면 99). 실패해도 샘플러 종료와 덤프는 한다.
+#
+# 확장점(#250). 셋 다 주지 않으면 확장 전과 같은 명령이 같은 순서로 돈다.
+#   K6_SCRIPT          측정 k6 스크립트(기본 loadtest/k6/read-api-baseline.js). 측정 k6에만 쓴다. 측정 전 웜업은 계속
+#                      read-api-baseline.js(mixed 비중)다
+#   PRE_MEASURE_HOOK   웜업·남은 요청 대기 뒤, pg_stat_statements reset·Hikari 샘플러 시작 전에 `bash -c`로 실행하는 명령.
+#                      실패(0이 아닌 종료)하면 측정을 중단한다(종료 코드 1)
+#   POST_MEASURE_HOOK  k6 종료 뒤, Hikari·외부 부하 샘플러를 멈춘 뒤, pg_stat_statements 덤프 전에 `bash -c`로 실행하는 명령.
+#                      실패해도 덤프는 하고 경고만 낸다(종료 코드는 k6의 것)
+#   hook에는 MEASURE_PREFIX(결과 파일 접두사 loadtest/results/raw/<RUN_ID>-<라벨>)를 env로 넘긴다. RUN_ID, BASE_URL,
+#   MANAGEMENT_URL, JWT_SECRET도 export돼 있다.
+#   MODE=place: 장소 검색 격리 측정(README 13)용. K6_SCRIPT가 있어야 하고, ramp처럼 --out csv와 단계별 Hikari 최대값을 낸다.
+#     보통은 run-place-isolation-measure.sh <조건>이 `place <조건>`으로 부른다(라벨 place-<조건>).
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -37,6 +49,14 @@ MODE="${1:-mixed}"
 API="${2:-}"
 if [ "$MODE" = "solo" ] && [ -z "$API" ]; then
 	echo "usage: $0 solo <api>" >&2
+	exit 2
+fi
+if [ "$MODE" = "place" ] && [ -z "${K6_SCRIPT:-}" ]; then
+	echo "usage: K6_SCRIPT=loadtest/k6/place-search-isolation.js $0 place <조건> (보통 run-place-isolation-measure.sh <조건>으로 실행한다)" >&2
+	exit 2
+fi
+if [ -n "${K6_SCRIPT:-}" ] && [ ! -f "$K6_SCRIPT" ]; then
+	echo "K6_SCRIPT 파일이 없다: $K6_SCRIPT (저장소 루트 기준 경로)" >&2
 	exit 2
 fi
 # 잠금 안에서 다시 실행한다. 중첩이면 measure-lock.sh가 다시 잡지 않고 바로 실행한다.
@@ -55,6 +75,7 @@ export BASE_URL="${BASE_URL:-http://localhost:${APP_PORT:-8080}}"
 export MANAGEMENT_URL="${MANAGEMENT_URL:-http://localhost:${APP_MANAGEMENT_PORT:-8081}}"
 PREWARM_DURATION="${PREWARM_DURATION:-2m}"
 PREWARM_RATE="${PREWARM_RATE:-100}"
+K6_SCRIPT="${K6_SCRIPT:-loadtest/k6/read-api-baseline.js}"
 if [ -z "${JWT_SECRET:-}" ]; then
 	JWT_SECRET="$(sed -n 's/^JWT_SECRET=//p' loadtest/.env | tr -d '\r')"
 	export JWT_SECRET
@@ -140,6 +161,13 @@ else
 	done
 	echo "== prewarm: 끝 (대기 $((SECONDS - drain_start))초) =="
 fi
+if [ -n "${PRE_MEASURE_HOOK:-}" ]; then
+	echo "== pre-measure hook: $PRE_MEASURE_HOOK =="
+	if ! MEASURE_PREFIX="$PREFIX" bash -c "$PRE_MEASURE_HOOK"; then
+		echo "측정 전 hook이 실패했다. 측정을 중단한다." >&2
+		exit 1
+	fi
+fi
 bash loadtest/scripts/pgss.sh reset || { echo "pg_stat_statements 리셋 실패. DB 컨테이너 상태를 확인한다. 측정을 중단한다." >&2; exit 1; }
 
 bash loadtest/scripts/hikari-sampler.sh "$PREFIX-hikari.csv" &
@@ -153,25 +181,29 @@ stop_sampler() {
 trap 'stop_sampler; exit 130' INT TERM
 
 K6_ARGS=()
-if [ "$MODE" = "ramp" ]; then
+if [ "$MODE" = "ramp" ] || [ "$MODE" = "place" ]; then
 	# 단계별 dropped_iterations와 시계열을 나중에 보려고 원시 지표를 남긴다(gzip CSV).
 	K6_ARGS+=(--out "csv=$PREFIX-k6-metrics.csv.gz")
 fi
 
-k6 run --quiet "${K6_ARGS[@]}" loadtest/k6/read-api-baseline.js 2>&1 | tee "$PREFIX-k6.log"
+k6 run --quiet "${K6_ARGS[@]}" "$K6_SCRIPT" 2>&1 | tee "$PREFIX-k6.log"
 K6_STATUS=${PIPESTATUS[0]}
 
 stop_sampler
 trap 'exit 130' INT
 trap 'exit 143' TERM
 stop_load_sampler
+if [ -n "${POST_MEASURE_HOOK:-}" ]; then
+	echo "== post-measure hook: $POST_MEASURE_HOOK =="
+	MEASURE_PREFIX="$PREFIX" bash -c "$POST_MEASURE_HOOK" || echo "측정 뒤 hook이 실패했다(exit $?). 덤프는 계속한다." >&2
+fi
 bash loadtest/scripts/pgss.sh dump "$PREFIX"
 
 echo "== hikari max (active / pending) =="
 awk -F, 'NR > 1 && $3 != "" { if ($3 > a) a = $3; if ($4 > p) p = $4; n++ }
 	END { printf "samples=%d active_max=%s pending_max=%s\n", n, a + 0, p + 0 }' "$PREFIX-hikari.csv"
 awk -F, 'NR > 1 && $3 == "" { n++ } END { if (n) printf "empty samples=%d (actuator가 2초 안에 응답하지 않음)\n", n }' "$PREFIX-hikari.csv"
-if [ "$MODE" = "ramp" ] && [ -s "$PREFIX-stages.csv" ]; then
+if { [ "$MODE" = "ramp" ] || [ "$MODE" = "place" ]; } && [ -s "$PREFIX-stages.csv" ]; then
 	echo "== hikari max by stage (stages.csv 구간, 빈 샘플 제외) =="
 	awk -F, '
 		FNR == NR { if (FNR > 1) { st[++k] = $1; from[k] = $3; to[k] = $4 } next }

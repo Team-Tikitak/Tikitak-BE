@@ -11,6 +11,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.util.StringUtils;
 import org.springframework.web.util.UriComponentsBuilder;
 
 import java.io.IOException;
@@ -27,7 +28,7 @@ import java.util.List;
 @Transactional(readOnly = true)
 public class PlaceService {
 
-	private static final String KAKAO_KEYWORD_SEARCH_URI = "https://dapi.kakao.com/v2/local/search/keyword.json";
+	private static final String KAKAO_KEYWORD_SEARCH_PATH = "/v2/local/search/keyword.json";
 
 	private final KakaoMapProperties kakaoMapProperties;
 	private final ObjectMapper objectMapper;
@@ -56,7 +57,8 @@ public class PlaceService {
 	}
 
 	private URI buildUri(String query, String longitude, String latitude, Integer radius, Integer page, Integer size) {
-		UriComponentsBuilder builder = UriComponentsBuilder.fromUriString(KAKAO_KEYWORD_SEARCH_URI)
+		String baseUrl = StringUtils.trimTrailingCharacter(kakaoMapProperties.baseUrl(), '/');
+		UriComponentsBuilder builder = UriComponentsBuilder.fromUriString(baseUrl + KAKAO_KEYWORD_SEARCH_PATH)
 				.queryParam("query", query);
 
 		if (longitude != null && latitude != null) {

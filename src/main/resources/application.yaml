@@ -96,6 +96,7 @@ image:
 kakao:
   map:
     rest-api-key: ${KAKAO_MAP_REST_API_KEY}
+    base-url: ${KAKAO_MAP_BASE_URL:https://dapi.kakao.com}
 
 firebase:
   credentials-base64: ${FIREBASE_CREDENTIALS_BASE64:}
