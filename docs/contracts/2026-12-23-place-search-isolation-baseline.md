@@ -2,7 +2,7 @@
 
 - **관련 이슈**: #250
 - **브랜치**: `test/#250-place-search-isolation` (origin/develop cea447b에서 분기)
-- **상태**: 승인됨 (2026-12-23)
+- **상태**: 완료 (2026-12-24, PR #257)
 
 ## 목표
 카카오 장소 검색이 느려지거나 실패할 때, 장소 검색과 무관한 조회 API(#232 mixed)가 느려지는지 로컬에서 재고 베이스라인을 남긴다.
@@ -92,6 +92,7 @@
 
 ## 의도된 동작 변경
 - 없음. `KAKAO_MAP_BASE_URL`을 주지 않으면 요청 URI가 지금과 문자 단위로 같다(`https://dapi.kakao.com/v2/local/search/keyword.json?...`).
+- 리뷰 반영(아래)으로 `base-url` 끝의 `/`는 떼고 경로를 붙인다. 끝에 `/`가 없는 주소(기본값 포함)는 URI가 그대로다.
 - `.env.example`의 mbeanregistry는 loadtest 환경에만 적용된다. 이후 loadtest 측정에도 켜지므로 README 고정 환경값 표에 추가하고, 오버헤드는 미확인으로 적는다.
 
 ## 완료 조건
@@ -107,6 +108,14 @@
 - [x] 9조건 측정 결과와 위 판정 표가 결과 문서에 있고, 모든 수치에 원시 파일 이름이 붙어 있음
 - [x] 개선 후보가 후속 이슈로 나눌 수 있는 단위로 정리돼 있음
 
+## 리뷰 반영 (2026-12-24, PR #257 CodeRabbit)
+- `PlaceService`: `base-url` 끝의 `/`를 떼고 경로를 붙인다(`//v2/...` 방지). `PlaceServiceTest`에 끝 `//` 주소로 경로가 `/v2/local/search/keyword.json`인지 보는 테스트를 더한다.
+- `PLACE_RATES`: 각 값이 양의 정수(`^[1-9][0-9]*$`)가 아니면 k6가 시작 전에 멈춘다(`1.5`가 `1`로 잘리지 않게).
+- 단계 판정: 대상 선택 실패(`pick_failures`)를 단계·API별로 세어 실패율 분모·분자에 넣는다. 표본이 없는 API가 있으면 그 단계는 합격이 아니라 `NO_DATA`다.
+- 래퍼: 잠금을 잡기 전과 보호 확인 전에 `loadtest/.env`의 `KAKAO_MAP_BASE_URL`이 로컬 가짜 카카오 API 포트인지 본다. POST hook에서 합격 단계의 `place_dropped` > 0을 무효로 표시한다(`-stage-validity.txt`, 경고·종료 코드 1).
+- 반복: 결정 4대로 불합격 경계가 나온 4조건(D1000·D3000·D4500·FHANG)을 위 수정이 들어간 jar와 스크립트로 1회 더 재고, 처음 불합격 RPS가 1회차와 같은지 결과 문서에 적는다(1회차에 빠뜨린 것을 리뷰에서 지적받음). 반복 중 PC가 절전 대기(Modern Standby)에 들어간 회차는 경계 비교에 쓰지 않고, FHANG은 측정 동안 절전 대기를 막고 한 번 더 쟀다(2026-12-24 사람 승인). 결과 문서 3-4.
+- 적용하지 않음: 가짜 서버 204 응답의 `Content-Length`. 측정은 5xx 모드에서 500만 쓰고 204를 보내는 조건이 없다.
+
 ## 커밋 구성
 1. `kakao.map.base-url` 설정 분리 + `PlaceServiceTest`
 2. 가짜 카카오 서버 + `.env.example`(base-url, mbeanregistry) + 샘플러 열 추가
@@ -114,6 +123,8 @@
 4. 결과 문서 + D4500 조건 변경(계약·래퍼·README). lessons-log는 남기지 않는다(2026-12-23 사람 결정)
 5. 리뷰 반영: 래퍼가 잠금을 잡은 뒤에 가짜 카카오 조건을 바꾸도록 수정
 6. `k6/lib/`를 `common/`·`read/`·`place/`로 정리 (README 구성 트리 갱신)
+7. 리뷰 반영(CodeRabbit): 끝 슬래시, `PLACE_RATES` 검증, 대상 선택 실패·`NO_DATA` 판정, 래퍼 `.env` 확인·단계 유효성 (README 13절 갱신)
+8. 불합격 경계 4조건 반복 측정 결과 + 계약 상태 변경
 
 ## 하지 말 것
 - **실제 카카오 API에 부하를 주지 않는다.** `KAKAO_MAP_REST_API_KEY`에 실제 키를 넣지 않는다.
