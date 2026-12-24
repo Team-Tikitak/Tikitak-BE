@@ -53,6 +53,10 @@ const { pick: PICK, bigTeamRatio: BIG_TEAM_RATIO, heavyCommentRatio: HEAVY_COMME
 // 단계 계획
 // ---------------------------------------------------------------------------
 const PLACE_RATES_RAW = __ENV.PLACE_RATES === undefined ? '1,2,5,10,20,40' : __ENV.PLACE_RATES.trim();
+// parseIntList는 "1.5"를 1로 바꾸므로 원문 항목이 양의 정수 형식인지 먼저 본다
+if (PLACE_RATES_RAW !== '' && !PLACE_RATES_RAW.split(',').every((v) => /^[1-9][0-9]*$/.test(v.trim()))) {
+	throw new Error(`PLACE_RATES는 양의 정수 목록이어야 한다. 받은 값: ${__ENV.PLACE_RATES}`);
+}
 const PLACE_RATES = PLACE_RATES_RAW === '' ? [] : parseIntList(PLACE_RATES_RAW);
 if (PLACE_RATES.some((r) => !Number.isInteger(r) || r < 1)) {
 	throw new Error(`PLACE_RATES는 양의 정수 목록이어야 한다. 받은 값: ${__ENV.PLACE_RATES}`);

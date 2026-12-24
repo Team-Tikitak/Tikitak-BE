@@ -1293,11 +1293,12 @@ bash loadtest/scripts/measure-lock.sh bash -c '
 
 래퍼가 하는 일(순서):
 
+0. `loadtest/.env`의 `KAKAO_MAP_BASE_URL`이 `http://localhost` 또는 `http://127.0.0.1`의 가짜 카카오 API 포트(`FAKE_KAKAO_PORT`, 기본 58080)인지 본다. 아니면 잠금을 잡기 전에 멈춘다(종료 코드 1). 2(a)의 보호 확인 전에도 한 번 더 본다
 1. PC 공용 잠금(10-4)을 잡는다. 아래는 모두 잠금 안이라, 잠금을 기다리는 다른 실행이 측정 중인 가짜 카카오 조건을 바꾸지 않는다. 가짜 카카오 제어 포트 확인, C1(ok)로 둔다. 웜업 동안 C1이다
 2. `run-measure.sh place <조건>`(8-4)을 `K6_SCRIPT=loadtest/k6/place-search-isolation.js`와 hook으로 부른다: (1에서 잡은 잠금 안이라 다시 잡지 않는다) 웜업(read-api-baseline.js mixed 비중 2분, 8-0) → 남은 요청 대기 →
    **PRE hook**: (a) 실제 카카오 보호 — C1에서 `k6/place-search-probe.js`로 장소 검색 1건을 보내 가짜 카카오 `ok` `received`가 정확히 1 늘었고 응답이 200인지 본다. 아니면 hook이 실패해 측정 k6를 돌리지 않고 멈춘다(종료 코드 1). (b) 조건 모드로 바꾸고 가짜 카카오 통계를 0으로 →
    `pg_stat_statements` reset → Hikari 샘플러 → 측정 k6 → 샘플러 종료 →
-   **POST hook**: 가짜 카카오 통계 저장, 단계별 dropped 집계 → `pg_stat_statements` 덤프 → 단계별 Hikari active/pending 최대값
+   **POST hook**: 가짜 카카오 통계 저장, 단계별 dropped 집계, 단계 유효성 확인(13-6) → `pg_stat_statements` 덤프 → 단계별 Hikari active/pending 최대값
 3. 끝나면(실패·Ctrl+C 포함) 가짜 카카오를 C1로 되돌리고 진행 중 요청이 0이 될 때까지 기다린다
 
 조건 하나는 웜업 2분 + 측정 12분 50초에 외부 부하 샘플러 준비(10초 안팎, 10-5)·남은 요청 대기·덤프 시간이 더해진다(계산, 약 15분). 9조건이면 약 2시간 15분 이상이다.
@@ -1327,17 +1328,22 @@ hook에는 `MEASURE_PREFIX`(결과 파일 접두사)가 env로 간다. `MODE=pla
 | `-fake-kakao-start.json` | 조건 적용·통계 초기화 직후 `/__stats`(`config`에 조건 모드) |
 | `-fake-kakao-stats.json` / `.txt` | k6 종료 뒤 `/__stats`와 모드별 표(받은 요청·완료·진행 중·클라이언트가 끊음) |
 | `-hikari.csv` | 8-4와 같다. acquire·Tomcat 열로 장소 검색 단계별 커넥션 대기와 스레드 점유를 본다 |
+| `-stage-validity.txt` | 유지 단계별 판정·`place_dropped`·유효 여부(아래). 무효 단계가 있으면 래퍼가 경고하고 종료 코드 1을 낸다 |
 
 판정(계약 "측정 설계"): 유지 단계마다 **고정 부하 API 중 하나라도** P95 > 300ms 또는 실패율 ≥ 1%이거나 그 단계 `fixed_dropped` > 0이면 불합격이다. 조건별로 처음 불합격한 장소 검색 RPS를 낸다.
+
+- 실패율의 분모에는 요청을 보내지 못한 대상 선택 실패(`pick_failures`)도 넣는다: (HTTP 실패 + 대상 선택 실패) / (요청 수 + 대상 선택 실패). 불합격 사유에는 `(대상 선택 실패 N)`이 붙는다.
+- 불합격 사유가 없는데 표본이 하나도 없는 API(요청도 대상 선택 실패도 0)가 있으면 그 단계는 `NO_DATA`다(사유 `표본 없음: ...`). 합격으로 세지 않는다.
 
 - P95·실패율 판정은 k6 요약이 한다(`-k6.log`의 판정 줄, `judgement.stages[].verdict`). 요약에는 단계별 dropped가 없으므로(`dropped_iterations`에는 단계 태그가 붙지 않는다) `-dropped-by-stage.csv`의 `fixed_dropped`를 함께 본다.
 - 전환 구간(`transition`)은 판정하지 않는다.
 - 장소 검색 outcome: `ok`(200·success), `place001`(카카오 호출 실패. 5xx·무응답·연결 거부가 모두 이것), `other_code`, `no_code`, `bad_body`, `network_error`(k6가 응답을 못 받음). 원인은 응답 시간과 앱 로그로 나눈다(타임아웃·연결 거부도 앱 로그에는 `response parsing failed`로 찍힌다).
 - `place`의 dropped(`place_dropped`)는 판정에 쓰지 않는다. 장소 검색이 목표 RPS에 못 미쳤다는 뜻이라 결과 문서에 같이 적는다.
+- 다만 합격(`PASS`)한 단계에서 `place_dropped` > 0이면 그 단계는 목표 RPS를 다 걸지 못하고 합격한 것이라 무효다(`-stage-validity.txt`의 `valid=no`). `MAX_VUS_PLACE`를 늘려 다시 잰다. 불합격 단계는 덜 걸고도 불합격했으므로 유효로 둔다.
 
 #### 13-7. 주의
 
-- **실제 카카오 주소를 쓰지 않는다.** `KAKAO_MAP_REST_API_KEY`에 실제 키를 넣지 않는다. 보호 확인이 실패하면 `.env`의 `KAKAO_MAP_BASE_URL`과 앱 재기동 여부부터 본다.
+- **실제 카카오 주소를 쓰지 않는다.** `KAKAO_MAP_REST_API_KEY`에 실제 키를 넣지 않는다. 래퍼는 `.env`의 주소를 먼저 확인하지만, 앱을 다른 env로 띄웠다면 그 확인을 지나 보호 확인 요청 1건이 그 주소로 갈 수 있다. 보호 확인이 실패하면 앱을 띄운 env와 재기동 여부부터 본다.
 - 가짜 서버는 받은 요청을 모두 센다. 측정 중에 다른 클라이언트(수동 `curl` 등)가 가짜 서버를 부르면 보호 확인이 실패하거나 통계가 섞인다.
 - `refuse`를 `curl`로 확인하면 Windows Git Bash의 `curl`은 닫힌 포트에서 약 2초 뒤 실패한다(curl 쪽 동작). 앱의 JDK HttpClient는 40ms 안에 실패했다(`server.mjs` 머리 주석, 2026-12-23 확인). curl의 2초를 연결 거부 지연으로 적지 않는다.
 - 같은 PC의 다른 작업 폴더가 가짜 서버 포트를 쓰면 `FAKE_KAKAO_PORT`·`FAKE_KAKAO_CONTROL_PORT`를 바꿔 띄우고, `FAKE_KAKAO_CONTROL_URL`과 `.env`의 `KAKAO_MAP_BASE_URL`도 맞춘다.

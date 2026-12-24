@@ -76,7 +76,10 @@ class PlaceServiceTest extends UnitTest {
 	}
 
 	private PlaceService placeService() {
-		String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
+		return placeService("http://127.0.0.1:" + server.getAddress().getPort());
+	}
+
+	private PlaceService placeService(String baseUrl) {
 		return new PlaceService(new KakaoMapProperties(API_KEY, baseUrl), new ObjectMapper());
 	}
 
@@ -116,6 +119,14 @@ class PlaceServiceTest extends UnitTest {
 
 		assertThat(receivedPath.get()).isEqualTo("/v2/local/search/keyword.json");
 		assertThat(parseQuery(receivedRawQuery.get())).containsExactly(Map.entry("query", "성수 카페"));
+	}
+
+	@Test
+	void baseUrl_끝의_슬래시는_빼고_경로를_붙인다() {
+		placeService("http://127.0.0.1:" + server.getAddress().getPort() + "//")
+				.searchPlaces("성수 카페", null, null, null, null, null);
+
+		assertThat(receivedPath.get()).isEqualTo("/v2/local/search/keyword.json");
 	}
 
 	@Test

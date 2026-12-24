@@ -89,10 +89,23 @@ apply_condition() {
 	fi
 }
 
-# 실제 카카오 보호: C1에서 장소 검색 1건을 보내 가짜 카카오가 받았는지 본다.
-# 앱의 KAKAO_MAP_BASE_URL이 이 가짜 서버가 아니면 received가 늘지 않으므로 여기서 멈춘다.
+# 실제 카카오 보호 1단계: loadtest/.env의 KAKAO_MAP_BASE_URL이 가짜 카카오 API 포트인지 본다(요청을 보내기 전).
+# 실행 중인 앱이 이 .env로 떴는지는 알 수 없으므로 2단계 probe로 다시 확인한다.
+check_env_base_url() {
+	local url port="${FAKE_KAKAO_PORT:-58080}"
+	url="$(grep -E '^KAKAO_MAP_BASE_URL=' "$ROOT/loadtest/.env" 2> /dev/null | tail -n 1 | cut -d= -f2- | tr -d '\r')"
+	if ! [[ "$url" =~ ^http://(localhost|127\.0\.0\.1):${port}/*$ ]]; then
+		echo "실제 카카오 보호: loadtest/.env의 KAKAO_MAP_BASE_URL이 가짜 카카오(http://localhost:$port)가 아니다: '${url}'" >&2
+		echo "  .env를 고치고 앱을 다시 띄운다(README 13-1). 장소 검색 요청을 보내지 않고 멈춘다." >&2
+		return 1
+	fi
+}
+
+# 실제 카카오 보호 2단계: C1에서 장소 검색 1건을 보내 가짜 카카오가 받았는지 본다.
+# 앱이 .env와 다른 주소로 떠 있으면 이 1건은 그 주소로 가고(가짜 키라 인증 실패), received가 늘지 않아 여기서 멈춘다.
 guard_real_kakao() {
 	local prefix="$1" before after probe_status
+	check_env_base_url || return 1
 	fk_set_mode ok > /dev/null || return 1
 	fk_wait_inflight_zero 30 || return 1
 	before="$(fk_received ok)" || return 1
@@ -152,6 +165,34 @@ dropped_by_stage() {
 		}'
 }
 
+# 장소 부하 미달 단계: place dropped가 있으면 그 단계는 목표 RPS보다 적게 보낸 것이라, PASS여도 판정에 쓰지 않는다.
+# 결과는 -stage-validity.txt. 미달한 PASS 단계가 있으면 1(VU를 늘려 다시 잰다. README 13-6)
+check_place_underload() {
+	local csv="$1" summary="$2" out="$3"
+	node -e '
+		const fs = require("fs");
+		const [csv, summary, out] = process.argv.slice(1);
+		const dropped = {};
+		for (const line of fs.readFileSync(csv, "utf8").trim().split(/\r?\n/).slice(1)) {
+			const f = line.split(",");
+			dropped[f[0]] = Number(f[5]);
+		}
+		const stages = JSON.parse(fs.readFileSync(summary, "utf8")).judgement.stages;
+		const bad = stages.filter((s) => s.verdict === "PASS" && dropped[s.stage] > 0);
+		const lines = ["stage,verdict,place_dropped,valid"];
+		for (const s of stages) {
+			const d = dropped[s.stage] ?? "";
+			lines.push([s.stage, s.verdict, d, s.verdict === "PASS" && d > 0 ? "no(place underload)" : "yes"].join(","));
+		}
+		fs.writeFileSync(out, lines.join("\n") + "\n");
+		console.log(lines.join("\n"));
+		if (bad.length > 0) {
+			console.error("장소 부하 미달로 판정에 쓰지 않는 PASS 단계: " + bad.map((s) => s.stage).join(", ") + " (MAX_VUS_PLACE를 늘려 다시 잰다)");
+			process.exit(1);
+		}
+	' "$csv" "$summary" "$out"
+}
+
 # ---------------------------------------------------------------------------
 # hook (run-measure.sh가 MEASURE_PREFIX와 함께 부른다)
 # ---------------------------------------------------------------------------
@@ -175,6 +216,10 @@ hook_post() {
 	echo "== 단계별 dropped_iterations ($MEASURE_PREFIX-dropped-by-stage.csv) =="
 	if dropped_by_stage "$MEASURE_PREFIX-stages.csv" "$MEASURE_PREFIX-k6-metrics.csv.gz" > "$MEASURE_PREFIX-dropped-by-stage.csv"; then
 		cat "$MEASURE_PREFIX-dropped-by-stage.csv"
+		if [ "$COND_PLACE" = "on" ]; then
+			echo "== 단계 유효성: 장소 부하 미달 ($MEASURE_PREFIX-stage-validity.txt) =="
+			check_place_underload "$MEASURE_PREFIX-dropped-by-stage.csv" "$MEASURE_PREFIX-k6-summary.json" "$MEASURE_PREFIX-stage-validity.txt" || rc=1
+		fi
 	else
 		rc=1
 	fi
@@ -204,6 +249,7 @@ if ! [[ "${FIXED_RATE:-}" =~ ^[1-9][0-9]*$ ]]; then
 	exit 2
 fi
 export FIXED_RATE
+check_env_base_url || exit 1
 # 가짜 카카오 모드를 바꾸기 전에 PC 공용 잠금을 잡는다. 잠금 밖에서 모드를 바꾸면, 잠금을 기다리는 두 번째 실행이
 # 다른 실행의 측정 중 조건을 ok로 되돌린다. 중첩이면 measure-lock.sh가 다시 잡지 않고 바로 실행한다(run-measure.sh와 같은 방식).
 if [ "${_PLACE_ISOLATION_IN_LOCK:-}" != 1 ]; then

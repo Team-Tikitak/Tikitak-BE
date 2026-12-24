@@ -3,6 +3,8 @@
 // threshold는 판정용이 아니라 handleSummary에 단계별 하위 지표가 나오게 하려고 건다. 모두 항상 통과하는 조건이라
 // k6 종료 코드로 측정이 끊기지 않는다. 판정은 아래 judgeStages()가 요약에서 한다(계약 "측정 설계").
 //   고정 부하 API 중 하나라도 p95 > 300ms 또는 실패율 >= 1%면 그 단계 불합격.
+//   실패율에는 대상 선택 실패(pick_failures: 요청을 보내지 못한 것)를 넣는다. HTTP 실패만 세면 보내지 못한 요청이 빠진다.
+//   기준을 넘은 API가 없어도 표본(HTTP 요청 + 선택 실패)이 0인 API가 하나라도 있으면 NO_DATA다(8종을 모두 확인한 게 아니다).
 //   fixed의 dropped_iterations는 태그에 단계가 없어 요약에는 전체 수만 있다. 단계별 수는 run-place-isolation-measure.sh가
 //   k6 원시 CSV(-k6-metrics.csv.gz)와 -stages.csv로 -dropped-by-stage.csv를 만든다.
 import { PLACE_OUTCOMES } from './response.js';
@@ -21,6 +23,9 @@ export function buildPlaceThresholds({ apiNames, stageLabels, placeOn }) {
 			th[`http_req_duration{${tags}}`] = ['max>=0'];
 			th[`http_req_failed{${tags}}`] = ['rate>=0'];
 			th[`checks{${tags}}`] = ['rate>=0'];
+			if (scope.length > 0) {
+				th[`pick_failures{${[...scope, `api:${api}`].join(',')}}`] = ['count>=0'];
+			}
 		}
 	}
 	th['dropped_iterations{scenario:fixed}'] = ['count>=0'];
@@ -41,43 +46,49 @@ export function buildPlaceThresholds({ apiNames, stageLabels, placeOn }) {
 }
 
 // 단계별 판정. rateOf(stage) → 그 단계 장소 검색 RPS
-// 반환: { stages: [{ stage, placeRate, verdict: PASS|FAIL|NO_DATA, reasons, apis: { api: { count, p95, failRate } } }], firstFail }
+// 반환: { stages: [{ stage, placeRate, verdict: PASS|FAIL|NO_DATA, reasons, missing, apis: { api: { count, pickFailures, p95, failRate } } }], firstFail }
 export function judgeStages(metrics, apiNames, stageLabels, rateOf) {
 	const stages = [];
 	let firstFail = null;
 	for (const s of stageLabels) {
 		const apis = {};
 		const reasons = [];
-		let seen = 0;
+		const missing = [];
 		for (const api of apiNames) {
 			const tags = ['scenario:fixed', `stage:${s}`, `api:${api}`];
 			const d = findMetricByTags(metrics, 'http_req_duration', tags);
 			const f = findMetricByTags(metrics, 'http_req_failed', tags);
+			const pf = findMetricByTags(metrics, 'pick_failures', [`stage:${s}`, `api:${api}`]);
 			const count = d ? d.values.count : 0;
+			const pickFailures = pf ? pf.values.count : 0;
+			const attempts = count + pickFailures;
 			const p95 = d && count > 0 ? d.values['p(95)'] : null;
-			const failRate = f && count > 0 ? f.values.rate : null;
-			apis[api] = { count, p95, failRate };
-			if (count === 0) {
+			const httpFails = f && count > 0 ? f.values.rate * count : 0;
+			const failRate = attempts > 0 ? (httpFails + pickFailures) / attempts : null;
+			apis[api] = { count, pickFailures, p95, failRate };
+			if (attempts === 0) {
+				missing.push(api);
 				continue;
 			}
-			seen++;
-			if (p95 > P95_LIMIT_MS) {
+			if (p95 !== null && p95 > P95_LIMIT_MS) {
 				reasons.push(`${api} p95 ${fmt(p95)}ms > ${P95_LIMIT_MS}`);
 			}
 			if (failRate >= FAIL_RATE_LIMIT) {
-				reasons.push(`${api} fail ${fmt(failRate * 100)}% >= ${FAIL_RATE_LIMIT * 100}`);
+				reasons.push(`${api} fail ${fmt(failRate * 100)}% >= ${FAIL_RATE_LIMIT * 100}`
+					+ (pickFailures > 0 ? ` (대상 선택 실패 ${pickFailures})` : ''));
 			}
 		}
 		let verdict = 'PASS';
-		if (seen === 0) {
-			verdict = 'NO_DATA';
-		} else if (reasons.length > 0) {
+		if (reasons.length > 0) {
 			verdict = 'FAIL';
+		} else if (missing.length > 0) {
+			verdict = 'NO_DATA';
+			reasons.push(`표본 없음: ${missing.join(', ')}`);
 		}
 		if (verdict === 'FAIL' && firstFail === null) {
 			firstFail = { stage: s, placeRate: rateOf(s) };
 		}
-		stages.push({ stage: s, placeRate: rateOf(s), verdict, reasons, apis });
+		stages.push({ stage: s, placeRate: rateOf(s), verdict, reasons, missing, apis });
 	}
 	return { criteria: { p95LimitMs: P95_LIMIT_MS, failRateLimit: FAIL_RATE_LIMIT, droppedPerStage: 'see -dropped-by-stage.csv' }, stages, firstFail };
 }

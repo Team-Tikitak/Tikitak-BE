@@ -11,6 +11,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.util.StringUtils;
 import org.springframework.web.util.UriComponentsBuilder;
 
 import java.io.IOException;
@@ -56,7 +57,8 @@ public class PlaceService {
 	}
 
 	private URI buildUri(String query, String longitude, String latitude, Integer radius, Integer page, Integer size) {
-		UriComponentsBuilder builder = UriComponentsBuilder.fromUriString(kakaoMapProperties.baseUrl() + KAKAO_KEYWORD_SEARCH_PATH)
+		String baseUrl = StringUtils.trimTrailingCharacter(kakaoMapProperties.baseUrl(), '/');
+		UriComponentsBuilder builder = UriComponentsBuilder.fromUriString(baseUrl + KAKAO_KEYWORD_SEARCH_PATH)
 				.queryParam("query", query);
 
 		if (longitude != null && latitude != null) {
